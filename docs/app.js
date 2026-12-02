@@ -1,0 +1,336 @@
+(function () {
+'use strict';
+var root = document.getElementById('root');
+var DAYS = ['일', '월', '화', '수', '목', '금', '토'];
+var S = { me: null, maxMembers: 40, period: 'month', tab: 'status', open: null, runs: [], busy: false };
+
+/* ---------- helpers ---------- */
+function h(tag, attrs) {
+  var e = document.createElement(tag);
+  if (attrs) for (var k in attrs) {
+    var v = attrs[k]; if (v == null || v === false) continue;
+    if (k === 'class') e.className = v;
+    else if (k.slice(0, 2) === 'on') e.addEventListener(k.slice(2), v);
+    else if (k === 'value') e.value = v;
+    else e.setAttribute(k, v === true ? '' : v);
+  }
+  for (var i = 2; i < arguments.length; i++) {
+    var c = arguments[i]; if (c == null || c === false) continue;
+    if (Array.isArray(c)) c.forEach(function (x) { if (x != null && x !== false) e.append(x); }); else e.append(c);
+  }
+  return e;
+}
+function put(el) {
+  var kids = [];
+  (function add(list) { for (var i = 0; i < list.length; i++) { var c = list[i]; if (c == null || c === false) continue; if (Array.isArray(c)) add(c); else kids.push(c); } })([].slice.call(arguments, 1));
+  el.replaceChildren.apply(el, kids);
+}
+function pad(n) { return String(n).padStart(2, '0'); }
+function today() { var d = new Date(); return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
+function fmtDate(s) { var p = s.split('-').map(Number); var dt = new Date(p[0], p[1] - 1, p[2]); return p[1] + '월 ' + p[2] + '일 (' + DAYS[dt.getDay()] + ')'; }
+function fmtHMS(sec) { var hh = Math.floor(sec / 3600), mm = Math.floor(sec % 3600 / 60), ss = sec % 60; return (hh ? hh + '시간 ' : '') + ((hh || mm) ? mm + '분 ' : '') + ss + '초'; }
+function fmtTot(sec) { if (sec < 60) return sec + '초'; var hh = Math.floor(sec / 3600), mm = Math.floor(sec % 3600 / 60); return hh ? hh + '시간 ' + mm + '분' : mm + '분'; }
+function fmtKm(km) { return (Math.round(km * 100) / 100) + 'km'; }
+function fmtPace(sec, km) { if (!(km > 0)) return ''; var p = Math.round(sec / km); return Math.floor(p / 60) + "'" + pad(p % 60) + '"/km'; }
+function toMin(t) { var p = t.split(':').map(Number); return p[0] * 60 + p[1]; }
+function durOf(s, e) { return (s && e) ? (toMin(e) - toMin(s) + 1440) % 1440 : 0; }
+function flagOf(r) {
+  if (r.km > 60) return '⚠ 거리가 매우 길어요 — 사진 확인';
+  var p = r.sec / r.km;
+  if (p < 150) return '⚠ 페이스가 너무 빨라요(' + fmtPace(r.sec, r.km) + ') — 사진 확인';
+  if (p > 1200) return '⚠ 페이스가 매우 느려요(' + fmtPace(r.sec, r.km) + ') — 사진 확인';
+  return '';
+}
+function sumOf(rs) { return rs.reduce(function (a, r) { a.n++; a.sec += r.sec; a.km += r.km; return a; }, { n: 0, sec: 0, km: 0 }); }
+function sumLine(rs) { var t = sumOf(rs); return t.n + '회 · ' + fmtTot(t.sec) + ' · ' + fmtKm(t.km); }
+function monthStart() { var d = new Date(); return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-01'; }
+
+function api(path, opts) {
+  return window.Data.call(path, opts).catch(function (e) {
+    if (e.status === 401 && S.me && path !== '/api/login') { S.me = null; renderAuth('login', '로그인이 만료됐어요. 다시 로그인하세요.'); }
+    throw e;
+  });
+}
+function flash(msg) { var t = h('div', { class: 'toast', role: 'status' }, msg); document.body.append(t); setTimeout(function () { t.remove(); }, 2400); }
+function overlay(node) {
+  var ov = h('div', { class: 'ov', onclick: function (e) { if (e.target === ov) close(); } }, node);
+  function close() { ov.remove(); document.removeEventListener('keydown', key); }
+  function key(e) { if (e.key === 'Escape') close(); }
+  document.addEventListener('keydown', key); document.body.append(ov); return close;
+}
+function openPhoto(src) { overlay(h('img', { src: src, alt: '증빙 사진' })); }
+function setStatus(el, msg, kind) { el.textContent = msg || ''; el.className = 'status' + (kind ? ' ' + kind : ''); }
+function confirmBtn(label, onYes, cls) {
+  var b = h('button', { class: 'btn sm ' + (cls || 'ghost') }, label), armed = false, t;
+  b.addEventListener('click', function () {
+    if (!armed) { armed = true; b.textContent = '정말? 한 번 더'; b.className = 'btn sm danger'; t = setTimeout(function () { armed = false; b.textContent = label; b.className = 'btn sm ' + (cls || 'ghost'); }, 3000); return; }
+    clearTimeout(t); onYes();
+  });
+  return b;
+}
+function modal(title, bodyNodes) {
+  var close;
+  var box = h('div', { class: 'box' }, h('h2', { style: 'margin:0 0 10px;font-size:16px' }, title), bodyNodes);
+  close = overlay(box);
+  return close;
+}
+
+/* ---------- photo ---------- */
+function shrink(file, max, q) {
+  return new Promise(function (res, rej) {
+    var u = URL.createObjectURL(file), img = new Image();
+    img.onload = function () {
+      URL.revokeObjectURL(u);
+      var w = img.naturalWidth, hh = img.naturalHeight, sc = Math.min(1, max / Math.max(w, hh));
+      w = Math.max(1, Math.round(w * sc)); hh = Math.max(1, Math.round(hh * sc));
+      var c = document.createElement('canvas'); c.width = w; c.height = hh;
+      c.getContext('2d').drawImage(img, 0, 0, w, hh);
+      c.toBlob(function (b) { b ? res(b) : rej(new Error('사진 변환에 실패했어요')); }, 'image/jpeg', q);
+    };
+    img.onerror = function () { URL.revokeObjectURL(u); rej(new Error('이 사진은 읽을 수 없어요. 스크린샷(PNG/JPG)으로 다시 시도하세요.')); };
+    img.src = u;
+  });
+}
+function blobToDataURL(b) { return new Promise(function (res, rej) { var r = new FileReader(); r.onload = function () { res(r.result); }; r.onerror = function () { rej(new Error('사진 변환에 실패했어요')); }; r.readAsDataURL(b); }); }
+async function photoData(file) {
+  var w = 1100, q = 0.75, url = '';
+  for (var i = 0; i < 4; i++) {
+    url = await blobToDataURL(await shrink(file, w, q));
+    if (url.length < 600000) return url;
+    w = Math.round(w * 0.75); q = Math.max(0.5, q - 0.1);
+  }
+  throw new Error('사진이 너무 커요');
+}
+
+/* ---------- shared UI ---------- */
+function topBar() {
+  return h('header', { class: 'top' },
+    h('div', null, h('div', { class: 'brand' }, '🏃 소대 런닝 기록'), h('div', { class: 'mute sm' }, S.me.name + (S.me.role === 'admin' ? ' · 관리자' : ''))),
+    h('div', { style: 'display:flex;gap:6px' },
+      h('button', { class: 'btn sm ghost', onclick: changePassword }, '비밀번호'),
+      h('button', { class: 'btn sm ghost', onclick: logout }, '로그아웃')));
+}
+function logout() { api('/api/logout', { method: 'POST' }).catch(function () {}).then(function () { S.me = null; renderAuth('login'); }); }
+function changePassword() {
+  var oldp = h('input', { type: 'password', autocomplete: 'current-password' }), newp = h('input', { type: 'password', autocomplete: 'new-password' });
+  var st = h('div', { class: 'status' }), close;
+  var go = h('button', { class: 'btn block', onclick: function () {
+    go.disabled = true;
+    api('/api/me/password', { method: 'POST', body: { oldPassword: oldp.value, newPassword: newp.value } })
+      .then(function () { close(); flash('비밀번호를 바꿨어요'); })
+      .catch(function (e) { setStatus(st, e.message, 'err'); go.disabled = false; });
+  } }, '변경');
+  close = modal('비밀번호 변경', [h('label', null, '현재 비밀번호', oldp), h('label', null, '새 비밀번호 (6자 이상)', newp), go, st,
+    h('button', { class: 'btn ghost block', style: 'margin-top:8px', onclick: function () { close(); } }, '닫기')]);
+}
+function photoThumb(r) {
+  var img = h('img', { class: 'thumb', loading: 'lazy', alt: '증빙' });
+  window.Data.photoUrl(r.photo).then(function (src) {
+    img.src = src;
+    img.addEventListener('click', function () { openPhoto(src); });
+  }).catch(function () { img.replaceWith(h('span', { class: 'mute sm' }, '사진 없음')); });
+  img.addEventListener('error', function () { img.replaceWith(h('span', { class: 'mute sm' }, '사진 없음')); });
+  return img;
+}
+// opts: admin (확인/삭제 관리자용), name (이름 표시), onChange
+function runCard(r, opts) {
+  opts = opts || {};
+  var flag = opts.admin ? flagOf(r) : '';
+  var pace = fmtPace(r.sec, r.km);
+  var right = h('div', { class: 'ra' }, photoThumb(r));
+  if (opts.admin) {
+    right.append(h('button', { class: 'btn sm' + (r.verified ? '' : ' ghost'), onclick: function () {
+      api('/api/admin/runs/' + r.id + '/verify', { method: 'POST', body: { ok: !r.verified } }).then(opts.onChange).catch(function (e) { flash(e.message); });
+    } }, r.verified ? '✔ 확인됨' : '확인'));
+    right.append(confirmBtn('삭제', function () { api('/api/admin/runs/' + r.id, { method: 'DELETE' }).then(opts.onChange).catch(function (e) { flash(e.message); }); }));
+  } else if (r.verified) {
+    right.append(h('span', { class: 'ok-badge' }, '✔ 확인됨'));
+  } else {
+    right.append(confirmBtn('삭제', function () { api('/api/runs/' + r.id, { method: 'DELETE' }).then(opts.onChange).catch(function (e) { flash(e.message); }); }));
+  }
+  return h('div', { class: 'run' },
+    h('div', { class: 'body' },
+      opts.name ? h('div', { class: 'rd' }, opts.name) : null,
+      h('div', opts.name ? { class: 'mute sm' } : { class: 'rd' }, fmtDate(r.date) + '  ' + r.start + ' ~ ' + r.end),
+      h('div', { class: 'rm' }, h('b', null, fmtHMS(r.sec)), ' · ', h('b', null, fmtKm(r.km)), pace ? ' · 페이스 ' + pace : ''),
+      flag ? h('div', { class: 'flag' }, flag) : null),
+    right);
+}
+
+/* ---------- auth ---------- */
+function renderAuth(mode, notice) {
+  mode = mode || 'login';
+  var st = h('div', { class: 'status', role: 'status' });
+  var user = h('input', { type: 'text', autocomplete: 'username', autocapitalize: 'none', autocorrect: 'off', spellcheck: 'false' });
+  var pass = h('input', { type: 'password', autocomplete: mode === 'login' ? 'current-password' : 'new-password' });
+  var name = h('input', { type: 'text', maxlength: '20', placeholder: '예: 일병 홍길동' });
+  var code = h('input', { type: 'text', autocapitalize: 'characters', autocorrect: 'off', spellcheck: 'false' });
+  var btn = h('button', { class: 'btn block', type: 'submit' }, mode === 'login' ? '로그인' : '가입하기');
+  var form = h('form', { class: 'card', onsubmit: function (e) {
+    e.preventDefault(); btn.disabled = true; setStatus(st, mode === 'login' ? '로그인 중…' : '가입 중…');
+    var p = mode === 'login'
+      ? api('/api/login', { method: 'POST', body: { username: user.value, password: pass.value } })
+      : api('/api/register', { method: 'POST', body: { username: user.value, password: pass.value, name: name.value, code: code.value } });
+    p.then(function (j) { S.me = j.user; route(); })
+      .catch(function (er) { setStatus(st, er.message, 'err'); btn.disabled = false; });
+  } },
+    h('label', null, '아이디', user),
+    h('label', null, '비밀번호' + (mode === 'login' ? '' : ' (6자 이상)'), pass),
+    mode === 'login' ? null : h('label', null, '이름 (계급 포함)', name),
+    mode === 'login' ? null : h('label', null, '소대 가입 코드', code),
+    btn, st);
+  put(root, 
+    h('header', { class: 'top' }, h('div', null, h('div', { class: 'brand' }, '🏃 소대 런닝 기록'), h('div', { class: 'mute sm' }, '로그인한 소대원만 이용할 수 있어요'))),
+    notice ? h('div', { class: 'notice' }, notice) : null,
+    h('div', { class: 'seg' },
+      h('button', { class: mode === 'login' ? 'on' : '', onclick: function () { renderAuth('login'); } }, '로그인'),
+      h('button', { class: mode === 'register' ? 'on' : '', onclick: function () { renderAuth('register'); } }, '가입')),
+    form);
+}
+
+/* ---------- member ---------- */
+function renderMember() {
+  var date = h('input', { type: 'date', value: today(), max: today() });
+  var start = h('input', { type: 'time' }), end = h('input', { type: 'time' });
+  var km = h('input', { type: 'number', step: '0.01', min: '0.1', max: '200', inputmode: 'decimal', placeholder: '예: 5.2' });
+  var file = h('input', { type: 'file', accept: 'image/*' });
+  var dur = h('div', { class: 'dur' }), prev = h('img', { class: 'prev', alt: '미리보기', hidden: true });
+  var st = h('div', { class: 'status', role: 'status' });
+  var save = h('button', { class: 'btn block', type: 'button' }, '저장');
+  var summary = h('div'), list = h('div');
+  function upd() { var m = durOf(start.value, end.value); dur.textContent = m ? '운동 시간: ' + fmtTot(m * 60) : ''; }
+  start.addEventListener('input', upd); end.addEventListener('input', upd);
+  file.addEventListener('change', function () {
+    var f = file.files[0];
+    if (prev.src && prev.src.indexOf('blob:') === 0) URL.revokeObjectURL(prev.src);
+    if (f) { prev.src = URL.createObjectURL(f); prev.hidden = false; } else prev.hidden = true;
+  });
+  save.addEventListener('click', async function () {
+    if (S.busy) return;
+    var f = file.files[0], m = durOf(start.value, end.value);
+    if (!date.value || !start.value || !end.value) return setStatus(st, '날짜와 시작/종료 시각을 입력하세요.', 'err');
+    if (!m) return setStatus(st, '시작과 종료 시각이 같아요.', 'err');
+    var k = parseFloat(String(km.value).replace(',', '.'));
+    if (!(k >= 0.1)) return setStatus(st, '런닝앱에 나온 거리를 km로 입력하세요. (예: 5.2)', 'err');
+    if (!f) return setStatus(st, '런닝앱 결과 화면 캡처를 첨부하세요.', 'err');
+    S.busy = true; save.disabled = true; setStatus(st, '사진 올리는 중…');
+    try {
+      var photo = await photoData(f);
+      await api('/api/runs', { method: 'POST', body: { date: date.value, start: start.value, end: end.value, km: k, photo: photo } });
+      start.value = ''; end.value = ''; km.value = ''; file.value = ''; prev.hidden = true; upd();
+      setStatus(st, '저장했어요 ✔', 'ok'); await load();
+    } catch (e) { setStatus(st, e.message, 'err'); }
+    finally { S.busy = false; save.disabled = false; }
+  });
+  async function load() {
+    try { S.runs = (await api('/api/runs')).runs; } catch (e) { return; }
+    var ms = monthStart();
+    put(summary, h('div', { class: 'card' }, h('div', { class: 'sum' },
+      h('div', null, h('div', { class: 'k' }, '이번 달'), h('div', { class: 'v' }, sumLine(S.runs.filter(function (r) { return r.date >= ms; })))),
+      h('div', null, h('div', { class: 'k' }, '전체'), h('div', { class: 'v' }, sumLine(S.runs))))));
+    put(list, S.runs.length ? S.runs.map(function (r) { return runCard(r, { onChange: load }); }) : h('div', { class: 'empty' }, '아직 기록이 없어요. 위에서 첫 기록을 추가해 보세요.'));
+  }
+  put(root, topBar(),
+    h('div', { class: 'card' },
+      h('h2', null, '런닝 기록 추가'),
+      h('div', { class: 'mute sm', style: 'margin-bottom:10px' }, '나이키 런닝앱 등 기록 앱의 결과 화면을 보고 그대로 입력하고, 그 화면을 캡처해 첨부하세요.'),
+      h('label', null, '날짜', date),
+      h('div', { class: 'row2' }, h('label', null, '시작 시각', start), h('label', null, '종료 시각', end)),
+      dur,
+      h('label', null, '거리 (km)', km),
+      h('label', null, '증빙 사진 (필수) — 런닝앱 결과 화면 캡처', file), prev,
+      save, st),
+    summary, list);
+  load();
+}
+
+/* ---------- admin ---------- */
+function renderAdmin() {
+  var body = h('div');
+  var tabs = h('div', { class: 'seg' });
+  function drawTabs() {
+    put(tabs, [['status', '현황'], ['pending', '검수'], ['settings', '설정']].map(function (t) {
+      return h('button', { class: S.tab === t[0] ? 'on' : '', onclick: function () { S.tab = t[0]; S.open = null; drawTabs(); show(); } }, t[1]);
+    }));
+  }
+  function show() { put(body, h('div', { class: 'empty' }, '불러오는 중…')); ({ status: tabStatus, pending: tabPending, settings: tabSettings })[S.tab](body).catch(function (e) { put(body, h('div', { class: 'notice' }, e.message)); }); }
+  put(root, topBar(), tabs, body);
+  drawTabs(); show();
+}
+async function tabStatus(box) {
+  var data = await api('/api/admin/summary?period=' + S.period);
+  var m = data.members;
+  var tot = m.reduce(function (a, x) { a.n += x.n; a.sec += x.sec; a.km += x.km; a.unv += x.unverified; return a; }, { n: 0, sec: 0, km: 0, unv: 0 });
+  var active = m.filter(function (x) { return x.n > 0; }).length;
+  var label = { week: '이번 주', month: '이번 달', all: '전체' }[S.period];
+  var seg = h('div', { class: 'seg' }, [['week', '이번 주'], ['month', '이번 달'], ['all', '전체']].map(function (p) {
+    return h('button', { class: S.period === p[0] ? 'on' : '', onclick: function () { S.period = p[0]; S.open = null; tabStatus(box); } }, p[1]);
+  }));
+  var out = [seg,
+    h('div', { class: 'card' }, h('div', { class: 'sum' },
+      h('div', null, h('div', { class: 'k' }, label + ' 참여'), h('div', { class: 'v' }, active + ' / ' + m.length + '명 (정원 ' + data.maxMembers + ')')),
+      h('div', null, h('div', { class: 'k' }, '합계'), h('div', { class: 'v' }, tot.n + '회 · ' + fmtTot(tot.sec) + ' · ' + fmtKm(tot.km)))),
+      h('div', { class: 'sm mute', style: 'margin-top:8px' }, '확인 대기 ' + tot.unv + '건')),
+    h('div', { class: 'bar' },
+      h('button', { class: 'btn sm ghost', onclick: function () { window.Data.exportCsv(S.period).catch(function (e) { flash(e.message); }); } }, '📋 엑셀(CSV) 받기'),
+      h('button', { class: 'btn sm ghost', onclick: function () { window.Data.exportJson().catch(function (e) { flash(e.message); }); } }, '💾 전체 백업(JSON)'))];
+  if (!m.length) out.push(h('div', { class: 'empty' }, '아직 가입한 소속원이 없어요. 설정 탭에서 가입 코드를 확인해 알려 주세요.'));
+  m.forEach(function (x) {
+    var isOpen = S.open === x.id;
+    out.push(h('button', { class: 'mhead', onclick: function () { S.open = isOpen ? null : x.id; tabStatus(box); } },
+      h('span', { class: 'n' }, (isOpen ? '▾ ' : '▸ ') + x.name),
+      h('span', { class: 's' }, x.n + '회 · ' + fmtTot(x.sec) + ' · ' + fmtKm(x.km), x.last ? h('div', null, '최근 ' + fmtDate(x.last)) : null, x.unverified ? h('div', { class: 'flag' }, '미확인 ' + x.unverified + '건') : null)));
+    if (isOpen) {
+      var wrap = h('div', { class: 'mbody' }, h('div', { class: 'empty' }, '불러오는 중…'));
+      out.push(wrap);
+      api('/api/admin/runs?user=' + x.id + '&period=' + S.period).then(function (j) {
+        put(wrap, j.runs.length ? j.runs.map(function (r) { return runCard(r, { admin: true, onChange: function () { tabStatus(box); } }); }) : h('div', { class: 'empty' }, '이 기간에 기록이 없어요.'));
+      }).catch(function (e) { put(wrap, h('div', { class: 'notice' }, e.message)); });
+    }
+  });
+  put(box, out);
+}
+async function tabPending(box) {
+  var j = await api('/api/admin/pending');
+  if (!j.runs.length) { put(box, h('div', { class: 'empty' }, '확인 대기 중인 기록이 없어요 👍')); return; }
+  put(box, h('div', { class: 'notice' }, '사진(런닝앱 화면)을 눌러 크게 보고, 입력한 거리·시간과 맞으면 [확인]을 누르세요. ' + (j.runs.length >= 200 ? '(최근 200건)' : '')),
+    j.runs.map(function (r) { return runCard(r, { admin: true, name: r.name, onChange: function () { tabPending(box); } }); }));
+}
+async function tabSettings(box) {
+  var s = await api('/api/admin/settings'), u = await api('/api/admin/users');
+  var codeIn = h('input', { type: 'text', value: s.joinCode, maxlength: '20', autocapitalize: 'characters' });
+  var st = h('div', { class: 'status' });
+  var codeCard = h('div', { class: 'card' },
+    h('h2', null, '소대 가입 코드'),
+    h('div', { class: 'mute sm', style: 'margin-bottom:8px' }, '이 코드를 아는 사람만 가입할 수 있어요. 소대원에게만 알려 주세요.'),
+    h('label', null, '코드 (영문·숫자·한글 4~20자)', codeIn),
+    h('div', { class: 'bar' },
+      h('button', { class: 'btn sm', onclick: function () { api('/api/admin/settings', { method: 'POST', body: { joinCode: codeIn.value } }).then(function () { setStatus(st, '코드를 바꿨어요', 'ok'); }).catch(function (e) { setStatus(st, e.message, 'err'); }); } }, '코드 변경'),
+      h('button', { class: 'btn sm ghost', onclick: function () { api('/api/admin/settings', { method: 'POST', body: { regOpen: !s.regOpen } }).then(function () { tabSettings(box); }).catch(function (e) { setStatus(st, e.message, 'err'); }); } }, s.regOpen ? '가입 닫기' : '가입 열기')),
+    h('div', { class: 'sm' }, '가입 상태: ' + (s.regOpen ? '열려 있음' : '닫힘')), st);
+  var users = h('div', { class: 'card' }, h('h2', null, '소속원 ' + u.users.length + ' / ' + u.maxMembers + '명'),
+    u.users.length ? u.users.map(function (x) {
+      return h('div', { class: 'urow' },
+        h('div', null, h('div', { style: 'font-weight:700' }, x.name), h('div', { class: 'mute sm' }, '@' + x.username)),
+        h('div', { style: 'display:flex;gap:6px' },
+          h('button', { class: 'btn sm ghost', onclick: function () { resetPw(x); } }, '비번 초기화'),
+          confirmBtn('삭제', function () { api('/api/admin/users/' + x.id, { method: 'DELETE' }).then(function () { tabSettings(box); }).catch(function (e) { flash(e.message); }); })));
+    }) : h('div', { class: 'empty' }, '가입한 소속원이 없어요.'));
+  put(box, codeCard, users, h('div', { class: 'sm mute' }, '소속원을 삭제하면 그 사람의 기록과 사진도 모두 지워져요.'));
+}
+function resetPw(x) {
+  var p = h('input', { type: 'text', autocomplete: 'off', placeholder: '새 임시 비밀번호 (6자 이상)' }), st = h('div', { class: 'status' }), close;
+  var go = h('button', { class: 'btn block', onclick: function () {
+    go.disabled = true;
+    api('/api/admin/users/' + x.id + '/password', { method: 'POST', body: { password: p.value } })
+      .then(function () { close(); flash('초기화했어요. 본인에게 알려 주세요.'); })
+      .catch(function (e) { setStatus(st, e.message, 'err'); go.disabled = false; });
+  } }, '초기화');
+  close = modal(x.name + ' 비밀번호 초기화', [h('label', null, '임시 비밀번호', p), go, st,
+    h('button', { class: 'btn ghost block', style: 'margin-top:8px', onclick: function () { close(); } }, '닫기')]);
+}
+
+/* ---------- boot ---------- */
+function route() { if (!S.me) renderAuth('login'); else if (S.me.role === 'admin') { S.tab = 'status'; renderAdmin(); } else renderMember(); }
+api('/api/me').then(function (j) { S.me = j.user; S.maxMembers = j.maxMembers; route(); }).catch(function () { S.me = null; renderAuth('login'); });
+})();

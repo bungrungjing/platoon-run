@@ -1,0 +1,125 @@
+import { PGlite } from '@electric-sql/pglite';
+import { pgcrypto } from '@electric-sql/pglite/contrib/pgcrypto';
+import fs from 'node:fs';
+import assert from 'node:assert/strict';
+
+const db = new PGlite({ extensions: { pgcrypto } });
+// ----- Supabase 환경 흉내 (auth / storage 스키마, 역할) -----
+await db.exec(`
+create schema extensions; create schema auth; create schema storage;
+create role anon nologin; create role authenticated nologin;
+create table auth.users (id uuid primary key default gen_random_uuid(), email text unique, encrypted_password text, raw_user_meta_data jsonb default '{}', updated_at timestamptz);
+create table auth.sessions (id uuid primary key default gen_random_uuid(), user_id uuid references auth.users(id) on delete cascade);
+create function auth.uid() returns uuid language sql stable as $$ select nullif(current_setting('request.jwt.claims', true)::jsonb->>'sub','')::uuid $$;
+create table storage.buckets (id text primary key, name text, public boolean, file_size_limit bigint, allowed_mime_types text[]);
+create table storage.objects (id uuid primary key default gen_random_uuid(), bucket_id text, name text);
+alter table storage.objects enable row level security;
+create function storage.foldername(name text) returns text[] language sql as $$ select (string_to_array(name,'/'))[1:array_length(string_to_array(name,'/'),1)-1] $$;
+grant usage on schema public, auth, storage, extensions to anon, authenticated;
+grant execute on function auth.uid() to anon, authenticated;
+grant select, insert, delete on storage.objects to authenticated;
+`);
+await db.exec(`create extension if not exists pgcrypto with schema extensions;`);
+await db.exec(fs.readFileSync('supabase/setup.sql', 'utf8'));
+await db.exec(fs.readFileSync('supabase/setup.sql', 'utf8')); // 두 번 실행해도 안전한지(재실행)
+
+let pass = 0;
+const ok = (n) => { pass++; console.log('  ✔', n); };
+async function as(uid, fn) {          // uid=null → anon
+  await db.exec(`reset role; select set_config('request.jwt.claims', '${uid ? JSON.stringify({ sub: uid, role: 'authenticated' }) : ''}', false); set role ${uid ? 'authenticated' : 'anon'};`);
+  try { return await fn(); } finally { await db.exec('reset role;'); }
+}
+const q = async (sql, p) => (await db.query(sql, p)).rows;
+async function signup(u, name, code) {
+  return db.query(`insert into auth.users (email, raw_user_meta_data) values ($1, $2) returning id`,
+    [u + '@x.test', JSON.stringify({ username: u, name, code })]);
+}
+async function throws(p, re) { try { await p; } catch (e) { assert.match(String(e.message), re); return; } assert.fail('예외가 나야 함'); }
+
+const code = (await q('select join_code from settings'))[0].join_code;
+assert.match(code, /^[0-9A-F]{8}$/); ok('가입 코드 자동 생성(8자리)');
+
+console.log('가입');
+await throws(signup('kim', '김일병', 'WRONG'), /가입 코드/); ok('틀린 코드 거부');
+await throws(signup('Kim!', '김', code), /check|violates/i); ok('이상한 아이디 거부');
+const kim = (await signup('kim', '김일병', code.toLowerCase())).rows[0].id; ok('코드 대소문자 무관 가입');
+assert.equal((await q(`select raw_user_meta_data from auth.users where id=$1`, [kim]))[0].raw_user_meta_data.code, undefined); ok('가입코드가 사용자 정보에 남지 않음');
+const lee = (await signup('lee', '이상병', code)).rows[0].id;
+await throws(signup('lee', '또이', code), /unique|duplicate/i); ok('아이디 중복 거부');
+await db.exec(`update settings set max_members=3`);
+const cmd = (await signup('cmd', '소대장', code)).rows[0].id;
+await throws(signup('park', '박', code), /정원/); ok('정원 초과 거부');
+await db.exec(`update profiles set role='admin' where id='${cmd}'`);
+const park = (await signup('park', '박', code)).rows[0].id; ok('관리자는 정원에 포함되지 않음');
+await db.exec(`update settings set reg_open=false`);
+await throws(signup('choi', '최', code), /닫혀/); ok('가입 닫힘 거부');
+assert.equal((await as(null, () => q('select join_open() as s')))[0].s, 'closed');
+await db.exec(`update settings set reg_open=true, max_members=40`);
+assert.equal((await as(null, () => q('select join_open() as s')))[0].s, 'ok'); ok('anon join_open');
+assert.ok((await as(null, () => q('select ping() as t')))[0].t); ok('anon ping');
+
+console.log('anon 차단');
+await throws(as(null, () => q('select * from runs')), /permission denied/); ok('anon 은 runs 못 읽음');
+await throws(as(null, () => q('select * from settings')), /permission denied/); ok('anon 은 settings 못 읽음');
+await throws(as(null, () => q('select admin_summary(current_date)')), /permission denied/); ok('anon 은 관리자 함수 못 씀');
+
+console.log('소속원 권한');
+const today = (await q(`select (now() at time zone 'Asia/Seoul')::date::text d`))[0].d;
+const ins = (uid, o = {}) => q(`insert into runs (user_id,date,start_time,end_time,km,photo_path,verified) values ($1,$2,$3,$4,$5,$6,$7) returning *`,
+  [uid, o.date || today, o.s || '06:00', o.e || '06:30', o.km ?? 5.2, o.p || `${uid}/a${Math.random()}.jpg`, o.v ?? false]);
+const r1 = (await as(kim, () => ins(kim)))[0];
+assert.equal(r1.sec, 1800); assert.equal(r1.km, '5.20'); ok('본인 기록 추가 + 시간 자동 계산(30분)');
+assert.equal((await as(kim, () => ins(kim, { s: '23:50', e: '00:20', p: `${kim}/n.jpg` })))[0].sec, 1800); ok('자정 넘김 계산');
+await throws(as(kim, () => ins(lee)), /row-level security/); ok('남의 이름으로 기록 불가');
+await throws(as(kim, () => ins(kim, { v: true, s: '07:00' })), /row-level security/); ok('확인됨으로 직접 저장 불가');
+await throws(as(kim, () => ins(kim, { p: `${lee}/x.jpg`, s: '08:00' })), /row-level security/); ok('남의 사진 경로 불가');
+await throws(as(kim, () => ins(kim, { km: 500, s: '09:00' })), /check/i); ok('거리 범위 제한');
+await throws(as(kim, () => ins(kim, { date: '2099-01-01', s: '10:00' })), /날짜/); ok('미래 날짜 거부');
+await throws(as(kim, () => ins(kim, { date: '2000-01-01', s: '10:00' })), /날짜/); ok('1년 넘은 날짜 거부');
+await throws(as(kim, () => ins(kim)), /unique|duplicate|row-level/i); ok('같은 기록 중복 거부'); // photo_path 랜덤이라 시간 중복으로 걸림
+await as(lee, () => ins(lee, { km: 12 }));
+assert.equal((await as(kim, () => q('select * from runs'))).length, 2); ok('내 기록만 보임');
+assert.equal((await as(kim, () => q('select * from profiles'))).length, 1); ok('내 프로필만 보임');
+assert.equal((await as(kim, () => q('select * from settings'))).length, 0); ok('가입코드(settings) 안 보임');
+assert.equal((await as(kim, () => db.query(`update runs set km=99 where id=$1`, [r1.id]))).affectedRows, 0); ok('본인 기록 수정 불가');
+assert.equal((await as(kim, () => db.query(`update profiles set role='admin' where id=$1`, [kim]))).affectedRows, 0); ok('스스로 관리자 승격 불가');
+await throws(as(kim, () => q('select admin_summary(current_date)')), /forbidden/); ok('소속원은 관리자 함수 불가');
+await throws(as(kim, () => q(`select admin_delete_user('${lee}')`)), /forbidden/); ok('소속원은 남 삭제 불가');
+
+console.log('관리자');
+assert.equal((await as(cmd, () => q('select * from runs'))).length, 3); ok('관리자는 전체 기록 조회');
+assert.equal((await as(cmd, () => q('select * from settings'))).length, 1); ok('관리자는 설정 조회');
+assert.equal((await as(cmd, () => db.query(`update runs set verified=true where id=$1`, [r1.id]))).affectedRows, 1); ok('확인 처리');
+assert.equal((await as(kim, () => db.query(`delete from runs where id=$1`, [r1.id]))).affectedRows, 0); ok('확인된 기록은 본인 삭제 불가');
+const sum = await as(cmd, () => q(`select * from admin_summary('0001-01-01')`));
+assert.equal(sum[0].name, '이상병'); assert.equal(Number(sum[0].km), 12); assert.equal(sum.length, 3); ok('요약: 거리 순 정렬, 관리자 제외');
+assert.equal(Number(sum.find((x) => x.name === '김일병').unverified), 1); ok('미확인 건수');
+const pend = await as(cmd, () => q(`select r.id, p.name from runs r join profiles p on p.id=r.user_id where not r.verified`));
+assert.equal(pend.length, 2); ok('검수 대기 목록');
+const kr = (await as(kim, () => q('select id from runs where not verified')))[0];
+assert.equal((await as(kim, () => db.query(`delete from runs where id=$1`, [kr.id]))).affectedRows, 1); ok('확인 전 기록은 본인 삭제 가능');
+await as(cmd, () => q(`select admin_reset_password('${kim}', 'newpass1')`));
+const hash = (await q(`select encrypted_password p, extensions.crypt('newpass1', encrypted_password) = encrypted_password as ok from auth.users where id=$1`, [kim]))[0];
+assert.ok(hash.ok); ok('비밀번호 초기화(bcrypt)');
+await throws(as(cmd, () => q(`select admin_reset_password('${kim}', '123')`)), /6자/); ok('짧은 비밀번호 거부');
+await throws(as(cmd, () => q(`select admin_reset_password('${cmd}', 'newpass1')`)), /소속원이 아니에요/); ok('관리자 계정은 초기화 대상 아님');
+await as(cmd, () => q(`select admin_delete_user('${lee}')`));
+assert.equal((await q(`select count(*)::int c from runs where user_id=$1`, [lee]))[0].c, 0);
+assert.equal((await q(`select count(*)::int c from profiles where id=$1`, [lee]))[0].c, 0); ok('소속원 삭제 시 기록도 함께 삭제');
+await throws(as(cmd, () => q(`update settings set join_code='abc'`)), /check/i); ok('가입코드 4자 미만 거부');
+
+console.log('사진 저장소 정책');
+const sp = await q(`select file_size_limit, public from storage.buckets where id='photos'`);
+assert.equal(Number(sp[0].file_size_limit), 1048576); assert.equal(sp[0].public, false); ok('비공개 버킷, 1MB 제한');
+const put = (uid, name) => as(uid, () => q(`insert into storage.objects (bucket_id, name) values ('photos', $1)`, [name]));
+await put(park, `${park}/p1.jpg`); ok('본인 폴더에 업로드');
+await throws(put(park, `${kim}/hack.jpg`), /row-level security/); ok('남의 폴더에 업로드 불가');
+assert.equal((await as(kim, () => q(`select * from storage.objects`))).length, 0); ok('남의 사진 못 봄');
+assert.equal((await as(cmd, () => q(`select * from storage.objects`))).length, 1); ok('관리자는 모든 사진 봄');
+// 확인된 기록의 사진은 본인이 못 지움
+const r2 = (await as(park, () => ins(park, { p: `${park}/p1.jpg` })))[0];
+await as(cmd, () => db.query(`update runs set verified=true where id=$1`, [r2.id]));
+assert.equal((await as(park, () => db.query(`delete from storage.objects where name=$1`, [`${park}/p1.jpg`]))).affectedRows, 0); ok('확인된 기록의 사진은 본인 삭제 불가');
+assert.equal((await as(cmd, () => db.query(`delete from storage.objects where name=$1`, [`${park}/p1.jpg`]))).affectedRows, 1); ok('관리자는 사진 삭제 가능');
+
+console.log(`\n전체 통과: ${pass}개`);

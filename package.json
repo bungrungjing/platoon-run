@@ -1,0 +1,9 @@
+{
+  "name": "platoon-run",
+  "version": "2.0.0",
+  "private": true,
+  "description": "소대 런닝 기록 앱 (정적 웹페이지 + Supabase)",
+  "type": "module",
+  "scripts": { "test": "node test-sql.mjs && node e2e.mjs" },
+  "devDependencies": { "@electric-sql/pglite": "^0.3.0", "jsdom": "^26.0.0" }
+}
