@@ -176,7 +176,9 @@ function runCard(r, opts) {
   } else {
     right.append(confirmBtn('삭제', function () { api('/api/runs/' + r.id, { method: 'DELETE' }).then(opts.onChange).catch(function (e) { flash(e.message); }); }));
   }
-  return h('div', { class: 'run' },
+  var chk = opts.sel ? h('input', { type: 'checkbox', class: 'chk', 'aria-label': '선택', checked: opts.sel.has(r.id), onchange: function (e) { if (e.target.checked) opts.sel.add(r.id); else opts.sel.delete(r.id); if (opts.onSelect) opts.onSelect(); } }) : null;
+  return h('div', { class: 'run' + (chk ? ' sel' : ''), 'data-id': r.id, 'data-flag': flag ? '1' : null },
+    chk,
     h('div', { class: 'body' },
       opts.name ? h('div', { class: 'rd' }, opts.name) : null,
       h('div', opts.name ? { class: 'mute sm' } : { class: 'rd' }, fmtDate(r.date) + '  ' + r.start + ' ~ ' + r.end),
@@ -356,8 +358,33 @@ async function tabStatus(box) {
 async function tabPending(box) {
   var j = await api('/api/admin/pending');
   if (!j.runs.length) { put(box, h('div', { class: 'empty' }, '확인 대기 중인 기록이 없어요 👍')); return; }
-  put(box, h('div', { class: 'notice' }, '사진(런닝앱 화면)을 눌러 크게 보고, 입력한 거리·시간과 맞으면 [확인]을 누르세요. ' + (j.runs.length >= 200 ? '(최근 200건)' : '')),
-    j.runs.map(function (r) { return runCard(r, { admin: true, name: r.name, onChange: function () { tabPending(box); } }); }));
+  var sel = new Set(), armed = false, tm;
+  var info = h('span', { class: 'mute sm' });
+  var go = h('button', { class: 'btn sm', type: 'button' });
+  function boxes() { return [].slice.call(box.querySelectorAll('input.chk')); }
+  function upd() {
+    var n = sel.size; info.textContent = n ? n + '건 선택됨' : '';
+    armed = false; clearTimeout(tm); go.disabled = !n; go.className = 'btn sm'; go.textContent = '✔ 선택한 ' + n + '건 확인';
+  }
+  function setAll(on, onlyNormal) {
+    j.runs.forEach(function (r) { if (on && (!onlyNormal || !flagOf(r))) sel.add(r.id); else if (!on) sel.delete(r.id); });
+    boxes().forEach(function (c) { c.checked = sel.has(Number(c.closest('.run').getAttribute('data-id'))); }); upd();
+  }
+  go.addEventListener('click', function () {
+    if (!sel.size) return;
+    if (!armed) { armed = true; go.className = 'btn sm danger'; go.textContent = '사진 다 보셨나요? ' + sel.size + '건 확인 — 한 번 더'; tm = setTimeout(upd, 4000); return; }
+    clearTimeout(tm); go.disabled = true;
+    api('/api/admin/runs/verify-bulk', { method: 'POST', body: { ids: Array.from(sel) } })
+      .then(function (r) { flash(r.n + '건을 확인했어요'); refreshPend(); tabPending(box); })
+      .catch(function (e) { flash(e.message); upd(); });
+  });
+  var nFlag = j.runs.filter(flagOf).length;
+  put(box, h('div', { class: 'notice' }, '사진(런닝앱 화면)을 눌러 크게 보고, 입력한 거리·시간과 맞으면 [확인]을 누르세요. 여러 건은 체크해서 한꺼번에 확인할 수 있어요. ' + (j.runs.length >= 200 ? '(최근 200건)' : '')),
+    h('div', { class: 'bar pbar' },
+      h('button', { class: 'btn sm ghost', type: 'button', onclick: function () { setAll(true, true); } }, '정상 기록 전체 선택' + (nFlag ? ' (⚠ ' + nFlag + '건 제외)' : '')),
+      h('button', { class: 'btn sm ghost', type: 'button', onclick: function () { setAll(false); } }, '선택 해제'), go, info),
+    j.runs.map(function (r) { return runCard(r, { admin: true, name: r.name, sel: sel, onSelect: upd, onChange: function () { tabPending(box); } }); }));
+  upd();
 }
 async function tabSearch(box) {
   var F = S.sf || (S.sf = { q: '', from: '', to: '', status: '', minKm: '' });

@@ -259,6 +259,13 @@ route('POST', /^\/api\/admin\/runs\/(\d+)\/verify$/, async function (m, q, b) {
   if (!r.length) throw fail('기록을 찾을 수 없어요.', 404);
   return { ok: true };
 });
+route('POST', /^\/api\/admin\/runs\/verify-bulk$/, async function (m, q, b) {
+  var ids = (Array.isArray(b.ids) ? b.ids : []).map(Number).filter(function (x) { return x > 0; });
+  if (!ids.length) throw fail('확인할 기록을 고르세요.');
+  if (ids.length > 200) throw fail('한 번에 200건까지 확인할 수 있어요.');
+  var r = ck(await sb.from('runs').update({ verified: true }).in('id', ids).select('id'));
+  return { ok: true, n: r.length };
+});
 route('DELETE', /^\/api\/admin\/runs\/(\d+)$/, async function (m) {
   var r = ck(await sb.from('runs').delete().eq('id', m[1]).select('photos'));
   await removePhotos(flat(r));

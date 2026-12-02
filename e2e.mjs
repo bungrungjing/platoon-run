@@ -296,6 +296,28 @@ console.log('\n--- 사진 자동 정리 ---');
   const sv = [...a3.document.querySelectorAll('.card')].find((c) => /사진 자동 정리/.test(c.textContent)).querySelector('button'); sv.click(); await sleep(500);
   ok((await be.db.query(`select photo_cycle from settings`)).rows[0].photo_cycle === 'month', '설정 탭에서 주기 바꾸기');
 }
+// ===== 한꺼번에 확인 =====
+console.log('\n--- 한꺼번에 확인 ---');
+{
+  const ins = (st, en, km) => be.db.query(`insert into runs (user_id,date,start_time,end_time,km,photos,verified) values ($1,$2,$3,$4,$5,'{}',false)`, [kimId, today, st, en, km]);
+  await ins('12:00', '12:30', 5); await ins('13:00', '13:40', 6); await ins('14:00', '14:10', 5);   // 마지막은 페이스 2'00" → ⚠ 의심
+  const bw = await cb.open(); click(bw, '.seg button', '검수'); await sleep(700);
+  const cks = () => [...bw.document.querySelectorAll('input.chk')];
+  ok(cks().length === 5 && cks().every((c) => !c.checked), '검수 탭: 대기 5건, 처음엔 아무것도 선택 안 됨');
+  const flagged = [...bw.document.querySelectorAll('.run')].filter((r) => r.getAttribute('data-flag') === '1').length;
+  ok(flagged === 1, '이상 기록 1건에 ⚠ 표시');
+  click(bw, 'button', '정상 기록 전체 선택'); await sleep(50);
+  ok(cks().filter((c) => c.checked).length === 4 && /4건 선택됨/.test(txt(bw)), '정상 기록 4건만 선택(⚠ 건은 제외)');
+  const go = [...bw.document.querySelectorAll('button')].find((b) => /선택한 4건 확인/.test(b.textContent));
+  go.click(); await sleep(30);
+  ok(/한 번 더/.test(go.textContent) && (await be.db.query(`select count(*)::int c from runs where verified`)).rows[0].c < 1000 && (await be.db.query(`select count(*)::int c from runs where not verified`)).rows[0].c === 5, '첫 클릭은 확인만 요청(아직 처리 안 됨)');
+  go.click(); await sleep(900);
+  ok((await be.db.query(`select count(*)::int c from runs where not verified`)).rows[0].c === 1, '두 번째 클릭에 4건 확인 처리, ⚠ 건만 미확인으로 남음');
+  ok(bw.document.querySelectorAll('.run').length === 1 && bw.document.querySelector('.pbadge').textContent === '1', '목록과 배지가 1건으로 갱신');
+  bw.document.querySelector('input.chk').click(); await sleep(30);
+  click(bw, 'button', '선택 해제'); await sleep(30);
+  ok(cks().every((c) => !c.checked), '선택 해제');
+}
 if (process.env.SNAP) { fs.writeFileSync('/tmp/snap-archive.html', adm.document.documentElement.outerHTML); fs.writeFileSync('/tmp/snap-member.html', k2.document.documentElement.outerHTML); }
 console.log(failed ? `\n실패 ${failed}건` : '\n전체 통과');
 process.exit(failed ? 1 : 0);
