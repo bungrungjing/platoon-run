@@ -2,7 +2,7 @@
 'use strict';
 var root = document.getElementById('root');
 var DAYS = ['일', '월', '화', '수', '목', '금', '토'];
-var S = { me: null, maxMembers: 40, period: 'month', tab: 'status', open: null, runs: [], busy: false, mq: '', sf: null, saved: {} };
+var S = { me: null, maxMembers: 40, period: 'month', tab: 'status', open: null, runs: [], busy: false, pend: 0, mq: '', sf: null, saved: {} };
 
 /* ---------- helpers ---------- */
 function h(tag, attrs) {
@@ -124,6 +124,13 @@ function topBar() {
       h('button', { class: 'btn sm ghost', onclick: changePassword }, '비밀번호'),
       h('button', { class: 'btn sm ghost', onclick: logout }, '로그아웃')));
 }
+function refreshPend() {          // 관리자: 확인 대기 건수를 [검수] 탭에 배지로 표시
+  if (!S.me || S.me.role !== 'admin') return;
+  api('/api/admin/summary?period=all').then(function (d) {
+    S.pend = d.members.reduce(function (a, x) { return a + x.unverified; }, 0);
+    if (S.drawTabs) S.drawTabs();
+  }).catch(function () {});
+}
 function logout() { api('/api/logout', { method: 'POST' }).catch(function () {}).then(function () { S.me = null; renderAuth('login'); }); }
 function changePassword() {
   var oldp = h('input', { type: 'password', autocomplete: 'current-password' }), newp = h('input', { type: 'password', autocomplete: 'new-password' });
@@ -161,9 +168,9 @@ function runCard(r, opts) {
   var right = h('div', { class: 'ra' }, photoThumbs(r));
   if (opts.admin) {
     right.append(h('button', { class: 'btn sm' + (r.verified ? '' : ' ghost'), onclick: function () {
-      api('/api/admin/runs/' + r.id + '/verify', { method: 'POST', body: { ok: !r.verified } }).then(opts.onChange).catch(function (e) { flash(e.message); });
+      api('/api/admin/runs/' + r.id + '/verify', { method: 'POST', body: { ok: !r.verified } }).then(function () { refreshPend(); if (opts.onChange) opts.onChange(); }).catch(function (e) { flash(e.message); });
     } }, r.verified ? '✔ 확인됨' : '확인'));
-    right.append(confirmBtn('삭제', function () { api('/api/admin/runs/' + r.id, { method: 'DELETE' }).then(opts.onChange).catch(function (e) { flash(e.message); }); }));
+    right.append(confirmBtn('삭제', function () { api('/api/admin/runs/' + r.id, { method: 'DELETE' }).then(function () { refreshPend(); if (opts.onChange) opts.onChange(); }).catch(function (e) { flash(e.message); }); }));
   } else if (r.verified) {
     right.append(h('span', { class: 'ok-badge' }, '✔ 확인됨'));
   } else {
@@ -200,13 +207,14 @@ function renderAuth(mode, notice) {
     mode === 'login' ? null : h('label', null, '이름 (계급 포함)', name),
     mode === 'login' ? null : h('label', null, '소대 가입 코드', code),
     btn, st);
+  var guide = h('div', { class: 'center sm', style: 'margin-top:6px' }, h('a', { href: 'guide.html', target: '_blank', rel: 'noopener' }, '📖 사용 안내 보기'));
   put(root, 
     h('header', { class: 'top' }, h('div', null, h('div', { class: 'brand' }, '🏃 소대 런닝 기록'), h('div', { class: 'mute sm' }, '로그인한 소대원만 이용할 수 있어요'))),
     notice ? h('div', { class: 'notice' }, notice) : null,
     h('div', { class: 'seg' },
       h('button', { class: mode === 'login' ? 'on' : '', onclick: function () { renderAuth('login'); } }, '로그인'),
       h('button', { class: mode === 'register' ? 'on' : '', onclick: function () { renderAuth('register'); } }, '가입')),
-    form);
+    form, guide);
 }
 
 /* ---------- member ---------- */
@@ -275,7 +283,8 @@ function renderMember() {
       h('label', null, '거리 (km)', km),
       h('label', null, '증빙 사진 (필수, 최대 3장) — 런닝앱 결과 화면 캡처', pick), pv, pcount,
       save, st),
-    h('div', { class: 'mright' }, summary, list)));
+    h('div', { class: 'mright' }, summary, list)),
+    h('div', { class: 'center sm', style: 'margin-top:14px' }, h('a', { href: 'guide.html', target: '_blank', rel: 'noopener' }, '📖 사용 안내')));
   load();
 }
 
@@ -285,12 +294,12 @@ function renderAdmin() {
   var tabs = h('div', { class: 'seg' });
   function drawTabs() {
     put(tabs, [['status', '현황'], ['pending', '검수'], ['search', '검색'], ['archive', '보관'], ['settings', '설정']].map(function (t) {
-      return h('button', { class: S.tab === t[0] ? 'on' : '', onclick: function () { S.tab = t[0]; S.open = null; drawTabs(); show(); } }, t[1]);
+      return h('button', { class: S.tab === t[0] ? 'on' : '', onclick: function () { S.tab = t[0]; S.open = null; drawTabs(); show(); } }, t[1], t[0] === 'pending' && S.pend ? h('span', { class: 'pbadge', 'aria-label': '확인 대기 ' + S.pend + '건' }, S.pend) : null);
     }));
   }
   function show() { put(body, h('div', { class: 'empty' }, '불러오는 중…')); ({ status: tabStatus, pending: tabPending, search: tabSearch, archive: tabArchive, settings: tabSettings })[S.tab](body).catch(function (e) { put(body, h('div', { class: 'notice' }, e.message)); }); }
   put(root, topBar(), tabs, body);
-  drawTabs(); show();
+  S.drawTabs = drawTabs; drawTabs(); show(); refreshPend();
   if (!S.autoDone) {            // 관리자가 앱을 열면 지난 분기(또는 지난 달) 사진을 조용히 자동 정리
     S.autoDone = true;
     api('/api/admin/autopurge', { method: 'POST' }).then(function (r) { if (r.photos) flash('지난 기간 사진 ' + r.photos + '장을 자동으로 정리했어요'); }).catch(function () {});

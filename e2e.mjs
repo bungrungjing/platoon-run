@@ -106,10 +106,14 @@ ok(/확인 대기 2건/.test(txt(adm)) && /2 \/ 2명/.test(txt(adm)), '합계·�
 ok(!/소대장 대위/.test(txt(adm).replace(/소대장 대위 \(아이디 cmd\) · 관리자/, '')), '관리자 본인은 현황 목록에서 제외');
 click(adm, 'button.mhead'); await sleep(500);
 ok(/06:00 ~ 06:40/.test(txt(adm)) && adm.document.querySelector('.run img.thumb'), '소속원 펼치면 기록+사진');
+await sleep(300);
+ok(adm.document.querySelector('.pbadge') && adm.document.querySelector('.pbadge').textContent === '2', '[검수] 탭 배지에 확인 대기 2건 표시');
 click(adm, '.seg button', '검수'); await sleep(500);
 ok(/일병 김철수/.test(txt(adm)) && /상병 이영희/.test(txt(adm)) && adm.document.querySelectorAll('.run').length === 2, '검수 탭: 이름과 함께 대기 목록');
 click(adm, '.run button', '확인'); await sleep(600);
 ok(adm.document.querySelectorAll('.run').length === 1, '확인 처리하면 대기 목록에서 사라짐');
+await sleep(400);
+ok(adm.document.querySelector('.pbadge') && adm.document.querySelector('.pbadge').textContent === '1', '확인하면 배지 숫자가 1로 줄어듦');
 // 소속원 화면에 확인 표시 + 삭제 불가
 const lw = await lb.open();
 ok(/✔ 확인됨/.test(txt(lw)) || /확인됨/.test(txt(await kb.open())), '소속원 화면에 확인됨 표시');

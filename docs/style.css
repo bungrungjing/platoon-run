@@ -88,3 +88,5 @@ select{appearance:auto}
   .list,.memlist .mbody,.qgrid{grid-template-columns:1fr 1fr 1fr}
 }
 .mhead .s .tot{font-weight:700;color:var(--acc);font-size:15px}
+.pbadge{display:inline-block;margin-left:6px;min-width:20px;padding:1px 6px;border-radius:99px;background:var(--danger);color:#fff;font-size:12px;font-weight:700;line-height:1.5}
+a{color:var(--acc)}
