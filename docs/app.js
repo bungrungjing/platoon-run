@@ -119,7 +119,7 @@ async function photoData(file) {
 /* ---------- shared UI ---------- */
 function topBar() {
   return h('header', { class: 'top' },
-    h('div', null, h('div', { class: 'brand' }, '🏃 소대 런닝 기록'), h('div', { class: 'mute sm' }, S.me.name + (S.me.role === 'admin' ? ' · 관리자' : ''))),
+    h('div', null, h('div', { class: 'brand' }, '🏃 소대 런닝 기록'), h('div', { class: 'mute sm' }, S.me.name + ' (아이디 ' + S.me.username + ')' + (S.me.role === 'admin' ? ' · 관리자' : ''))),
     h('div', { style: 'display:flex;gap:6px' },
       h('button', { class: 'btn sm ghost', onclick: changePassword }, '비밀번호'),
       h('button', { class: 'btn sm ghost', onclick: logout }, '로그아웃')));
