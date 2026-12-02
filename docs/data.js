@@ -29,7 +29,7 @@ function periodStart(p) {
 }
 function normPeriod(p) { return p === 'week' || p === 'all' ? p : 'month'; }
 function mapRun(r) {
-  return { id: r.id, date: r.date, start: r.start_time, end: r.end_time, sec: r.sec, km: Number(r.km), verified: r.verified, photo: r.photo_path, name: r.profiles ? r.profiles.name : undefined };
+  return { id: r.id, date: r.date, start: r.start_time, end: r.end_time, sec: r.sec, km: Number(r.km), verified: r.verified, photos: r.photos || [], name: r.profiles ? r.profiles.name : undefined };
 }
 function emailOf(u) { return String(u).trim().toLowerCase() + '@' + (cfg.emailDomain || 'platoon-run.app'); }
 function checkPw(p) { if (typeof p !== 'string' || p.length < 6) throw fail('비밀번호는 6자 이상이에요.'); if (p.length > 72) throw fail('비밀번호가 너무 길어요.'); }
@@ -60,6 +60,15 @@ function removePhotos(paths) {
   if (!paths.length) return Promise.resolve();
   return sb.storage.from(BUCKET).remove(paths).then(function () {}, function () {});
 }
+// 정리(삭제)용: 사진 지우기에 실패하면 예외를 던져서, 기록을 지우기 전에 멈추게 함
+async function removePhotosStrict(paths) {
+  paths = paths.filter(Boolean);
+  for (var i = 0; i < paths.length; i += 100) {
+    var r = await sb.storage.from(BUCKET).remove(paths.slice(i, i + 100));
+    if (r.error) throw fail('사진을 지우지 못했어요: ' + (r.error.message || ''), 400);
+  }
+}
+function flat(rows) { return rows.reduce(function (a, x) { return a.concat(x.photos || []); }, []); }
 async function dataUrlToBlob(u) { return (await fetch(u)).blob(); }
 
 /* ---- 내보내기 ---- */
@@ -71,23 +80,59 @@ function download(name, text, type) {
   a.download = name; document.body.append(a); a.click();
   setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
 }
-async function allRuns(since) {
+async function allRuns(since, until) {
   var out = [], from = 0, step = 1000;
   for (;;) {
-    var r = await sb.from('runs').select('*, profiles(name,username)').gte('date', since).order('date').order('start_time').range(from, from + step - 1);
+    var qy = sb.from('runs').select('*, profiles(name,username)').gte('date', since);
+    if (until) qy = qy.lte('date', until);
+    var r = await qy.order('date').order('start_time').range(from, from + step - 1);
     var rows = ck(r); out = out.concat(rows);
     if (rows.length < step) return out;
     from += step;
   }
 }
+function saveCsv(rows, name) {
+  rows.sort(function (a, b) { return (a.profiles.name + a.date + a.start_time).localeCompare(b.profiles.name + b.date + b.start_time, 'ko'); });
+  var lines = [['이름', '아이디', '날짜', '시작', '종료', '시간', '거리(km)', '확인', '사진수'].join(',')];
+  rows.forEach(function (r) { lines.push([r.profiles.name, r.profiles.username, r.date, r.start_time, r.end_time, clock(r.sec), Number(r.km), r.verified ? '확인' : '', (r.photos || []).length].map(csvCell).join(',')); });
+  download(name, lines.join('\r\n'), 'text/csv');
+  return rows.length;
+}
 async function exportCsv(period) {
   period = normPeriod(period);
-  var rows = await allRuns(periodStart(period));
-  rows.sort(function (a, b) { return (a.profiles.name + a.date + a.start_time).localeCompare(b.profiles.name + b.date + b.start_time, 'ko'); });
-  var lines = [['이름', '아이디', '날짜', '시작', '종료', '시간', '거리(km)', '확인'].join(',')];
-  rows.forEach(function (r) { lines.push([r.profiles.name, r.profiles.username, r.date, r.start_time, r.end_time, clock(r.sec), Number(r.km), r.verified ? '확인' : ''].map(csvCell).join(',')); });
-  download('run-' + period + '-' + kstToday() + '.csv', lines.join('\r\n'), 'text/csv');
+  return saveCsv(await allRuns(periodStart(period)), 'run-' + period + '-' + kstToday() + '.csv');
 }
+async function exportRange(from, to) { return saveCsv(await allRuns(from, to), 'run-' + from + '_' + to + '.csv'); }
+
+/* ---- 검색 ---- */
+var SEARCH_PAGE = 50;
+async function searchRuns(f, offset, limit) {
+  var q = String(f.q || '').trim().toLowerCase(), ids = null;
+  if (q) {
+    var ps = ck(await sb.from('profiles').select('id,name,username').eq('role', 'member'));
+    ids = ps.filter(function (x) { return x.name.toLowerCase().indexOf(q) >= 0 || x.username.indexOf(q) >= 0; }).map(function (x) { return x.id; });
+    if (!ids.length) return [];
+  }
+  var qy = sb.from('runs').select('*, profiles(name,username)');
+  if (ids) qy = qy.in('user_id', ids);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(f.from || '')) qy = qy.gte('date', f.from);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(f.to || '')) qy = qy.lte('date', f.to);
+  if (f.status === 'verified') qy = qy.eq('verified', true);
+  if (f.status === 'pending') qy = qy.eq('verified', false);
+  var minKm = parseFloat(f.minKm);
+  if (minKm > 0) qy = qy.gte('km', minKm);
+  return ck(await qy.order('date', { ascending: false }).order('start_time', { ascending: false }).range(offset, offset + limit - 1));
+}
+async function exportSearch(f) {
+  var out = [], off = 0;
+  for (;;) { var rows = await searchRuns(f, off, 1000); out = out.concat(rows); if (rows.length < 1000) break; off += 1000; }
+  return saveCsv(out, 'run-search-' + kstToday() + '.csv');
+}
+
+/* ---- 3개월(분기) 단위 보관·정리 ---- */
+function quarterEnd(start) { var y = +start.slice(0, 4), m = +start.slice(5, 7) + 2, d = new Date(Date.UTC(y, m, 0)); return d.toISOString().slice(0, 10); }
+function currentQuarterStart() { var t = kstToday(), m = +t.slice(5, 7); return t.slice(0, 4) + '-' + pad(Math.floor((m - 1) / 3) * 3 + 1) + '-01'; }
+function isDate(s) { return /^\d{4}-\d{2}-\d{2}$/.test(s || ''); }
 async function exportJson() {
   var rows = await allRuns('0001-01-01');
   var users = ck(await sb.from('profiles').select('id,username,name,role,created_at'));
@@ -161,19 +206,26 @@ route('POST', /^\/api\/runs$/, async function (m, q, b) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(b.date || '')) throw fail('날짜를 확인하세요.');
   if (!/^\d{2}:\d{2}$/.test(b.start || '') || !/^\d{2}:\d{2}$/.test(b.end || '')) throw fail('시작/종료 시각을 확인하세요.');
   if (!(km >= 0.1 && km <= 200)) throw fail('거리는 0.1~200km 사이로 입력하세요.');
-  if (typeof b.photo !== 'string' || b.photo.indexOf('data:image/jpeg') !== 0) throw fail('증빙 사진이 필요해요.');
-  var blob = await dataUrlToBlob(b.photo);
-  var path = uid + '/' + Date.now() + '-' + Math.random().toString(36).slice(2, 8) + '.jpg';
-  var up = await sb.storage.from(BUCKET).upload(path, blob, { contentType: 'image/jpeg', upsert: false });
-  if (up.error) throw fail('사진을 올리지 못했어요: ' + up.error.message, up.error.statusCode || 400);
-  var ins = await sb.from('runs').insert({ date: b.date, start_time: b.start, end_time: b.end, km: km, photo_path: path }).select().single();
-  if (ins.error) { await removePhotos([path]); throw mapErr(ins.error, ins.status); }
+  var shots = Array.isArray(b.photos) ? b.photos : [];
+  if (shots.length < 1) throw fail('증빙 사진이 필요해요.');
+  if (shots.length > 3) throw fail('사진은 최대 3장까지예요.');
+  for (var i = 0; i < shots.length; i++) if (typeof shots[i] !== 'string' || shots[i].indexOf('data:image/jpeg') !== 0) throw fail('사진 형식이 올바르지 않아요.');
+  var paths = [];
+  for (var j = 0; j < shots.length; j++) {
+    var blob = await dataUrlToBlob(shots[j]);
+    var path = uid + '/' + Date.now() + '-' + j + Math.random().toString(36).slice(2, 8) + '.jpg';
+    var up = await sb.storage.from(BUCKET).upload(path, blob, { contentType: 'image/jpeg', upsert: false });
+    if (up.error) { await removePhotos(paths); throw fail('사진을 올리지 못했어요: ' + up.error.message, up.error.statusCode || 400); }
+    paths.push(path);
+  }
+  var ins = await sb.from('runs').insert({ date: b.date, start_time: b.start, end_time: b.end, km: km, photos: paths }).select().single();
+  if (ins.error) { await removePhotos(paths); throw mapErr(ins.error, ins.status); }
   return { run: mapRun(ins.data) };
 });
 route('DELETE', /^\/api\/runs\/(\d+)$/, async function (m) {
-  var r = ck(await sb.from('runs').delete().eq('id', m[1]).select('photo_path'));
+  var r = ck(await sb.from('runs').delete().eq('id', m[1]).select('photos'));
   if (!r.length) throw fail('확인된 기록은 삭제할 수 없어요.', 403);
-  await removePhotos(r.map(function (x) { return x.photo_path; }));
+  await removePhotos(flat(r));
   return { ok: true };
 });
 
@@ -198,9 +250,37 @@ route('POST', /^\/api\/admin\/runs\/(\d+)\/verify$/, async function (m, q, b) {
   return { ok: true };
 });
 route('DELETE', /^\/api\/admin\/runs\/(\d+)$/, async function (m) {
-  var r = ck(await sb.from('runs').delete().eq('id', m[1]).select('photo_path'));
-  await removePhotos(r.map(function (x) { return x.photo_path; }));
+  var r = ck(await sb.from('runs').delete().eq('id', m[1]).select('photos'));
+  await removePhotos(flat(r));
   return { ok: true };
+});
+route('GET', /^\/api\/admin\/search$/, async function (m, q) {
+  var off = Math.max(0, parseInt(q.get('offset') || '0', 10) || 0);
+  var rows = await searchRuns({ q: q.get('q'), from: q.get('from'), to: q.get('to'), status: q.get('status'), minKm: q.get('minKm') }, off, SEARCH_PAGE + 1);
+  return { runs: rows.slice(0, SEARCH_PAGE).map(mapRun), hasMore: rows.length > SEARCH_PAGE };
+});
+route('GET', /^\/api\/admin\/archive$/, async function () {
+  var rows = ck(await sb.rpc('admin_archive_stats')), cur = currentQuarterStart();
+  return { quarters: rows.map(function (x) { var s = String(x.q_start).slice(0, 10); return { start: s, end: quarterEnd(s), runs: Number(x.n_runs), photos: Number(x.n_photos), closed: s < cur }; }) };
+});
+route('POST', /^\/api\/admin\/archive\/purge$/, async function (m, q, b) {
+  if (!isDate(b.from) || !isDate(b.to) || b.from > b.to) throw fail('기간이 올바르지 않아요.');
+  if (b.mode !== 'photos' && b.mode !== 'all') throw fail('삭제 방식이 올바르지 않아요.');
+  if (b.to >= currentQuarterStart()) throw fail('진행 중인 분기는 정리할 수 없어요. 분기가 끝난 뒤에 해 주세요.');
+  var nRuns = 0, nPhotos = 0, last = 0;
+  for (var guard = 0; guard < 500; guard++) {
+    var qy = sb.from('runs').select('id,photos').gte('date', b.from).lte('date', b.to);
+    if (b.mode === 'photos') qy = qy.gt('id', last);
+    var rows = ck(await qy.order('id').limit(200));
+    if (!rows.length) break;
+    var paths = flat(rows);
+    await removePhotosStrict(paths);
+    var ids = rows.map(function (x) { return x.id; });
+    if (b.mode === 'all') ck(await sb.from('runs').delete().in('id', ids).select('id'));
+    else { ck(await sb.from('runs').update({ photos: [] }).in('id', ids).select('id')); last = ids[ids.length - 1]; }
+    nRuns += ids.length; nPhotos += paths.length;
+  }
+  return { runs: nRuns, photos: nPhotos };
 });
 route('GET', /^\/api\/admin\/users$/, async function () {
   var rows = ck(await sb.from('profiles').select('id,username,name,created_at').eq('role', 'member').order('name'));
@@ -247,5 +327,5 @@ function call(path, opts) {
   return Promise.reject(fail('알 수 없는 요청: ' + path, 404));
 }
 
-window.Data = { call: call, photoUrl: photoUrl, exportCsv: exportCsv, exportJson: exportJson };
+window.Data = { call: call, photoUrl: photoUrl, exportCsv: exportCsv, exportRange: exportRange, exportSearch: exportSearch, exportJson: exportJson };
 })();

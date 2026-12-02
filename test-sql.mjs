@@ -20,8 +20,17 @@ grant execute on function auth.uid() to anon, authenticated;
 grant select, insert, delete on storage.objects to authenticated;
 `);
 await db.exec(`create extension if not exists pgcrypto with schema extensions;`);
+// v1(사진 1장) 로 설치돼 있던 DB 에 새 setup.sql 을 다시 실행해도 기록·사진이 보존되는지
+await db.exec(fs.readFileSync('/tmp/setup_v1.sql', 'utf8'));
+await db.exec(`insert into auth.users (id, email, raw_user_meta_data) values ('00000000-0000-0000-0000-0000000000aa','old@x.test',('{"username":"old","name":"옛날","code":"' || (select join_code from settings) || '"}')::jsonb);
+  insert into runs (user_id,date,start_time,end_time,km,photo_path) values ('00000000-0000-0000-0000-0000000000aa', (now() at time zone 'Asia/Seoul')::date, '05:00','05:30',3,'00000000-0000-0000-0000-0000000000aa/old.jpg')`);
 await db.exec(fs.readFileSync('supabase/setup.sql', 'utf8'));
 await db.exec(fs.readFileSync('supabase/setup.sql', 'utf8')); // 두 번 실행해도 안전한지(재실행)
+const mig = (await db.query(`select photos from runs where user_id='00000000-0000-0000-0000-0000000000aa'`)).rows;
+assert.deepEqual(mig[0].photos, ['00000000-0000-0000-0000-0000000000aa/old.jpg']);
+assert.equal((await db.query(`select 1 from information_schema.columns where table_name='runs' and column_name='photo_path'`)).rows.length, 0);
+await db.exec(`delete from auth.users where id='00000000-0000-0000-0000-0000000000aa'`);
+console.log('  ✔ v1 → v2 이전: 기록·사진 보존, 재실행 안전'); 
 
 let pass = 0;
 const ok = (n) => { pass++; console.log('  ✔', n); };
@@ -65,18 +74,18 @@ await throws(as(null, () => q('select admin_summary(current_date)')), /permissio
 
 console.log('소속원 권한');
 const today = (await q(`select (now() at time zone 'Asia/Seoul')::date::text d`))[0].d;
-const ins = (uid, o = {}) => q(`insert into runs (user_id,date,start_time,end_time,km,photo_path,verified) values ($1,$2,$3,$4,$5,$6,$7) returning *`,
-  [uid, o.date || today, o.s || '06:00', o.e || '06:30', o.km ?? 5.2, o.p || `${uid}/a${Math.random()}.jpg`, o.v ?? false]);
+const ins = (uid, o = {}) => q(`insert into runs (user_id,date,start_time,end_time,km,photos,verified) values ($1,$2,$3,$4,$5,$6,$7) returning *`,
+  [uid, o.date || today, o.s || '06:00', o.e || '06:30', o.km ?? 5.2, o.p || [`${uid}/a${Math.random()}.jpg`], o.v ?? false]);
 const r1 = (await as(kim, () => ins(kim)))[0];
 assert.equal(r1.sec, 1800); assert.equal(r1.km, '5.20'); ok('본인 기록 추가 + 시간 자동 계산(30분)');
-assert.equal((await as(kim, () => ins(kim, { s: '23:50', e: '00:20', p: `${kim}/n.jpg` })))[0].sec, 1800); ok('자정 넘김 계산');
+assert.equal((await as(kim, () => ins(kim, { s: '23:50', e: '00:20', p: [`${kim}/n.jpg`] })))[0].sec, 1800); ok('자정 넘김 계산');
 await throws(as(kim, () => ins(lee)), /row-level security/); ok('남의 이름으로 기록 불가');
 await throws(as(kim, () => ins(kim, { v: true, s: '07:00' })), /row-level security/); ok('확인됨으로 직접 저장 불가');
-await throws(as(kim, () => ins(kim, { p: `${lee}/x.jpg`, s: '08:00' })), /row-level security/); ok('남의 사진 경로 불가');
+await throws(as(kim, () => ins(kim, { p: [`${lee}/x.jpg`], s: '08:00' })), /row-level security/); ok('남의 사진 경로 불가');
 await throws(as(kim, () => ins(kim, { km: 500, s: '09:00' })), /check/i); ok('거리 범위 제한');
 await throws(as(kim, () => ins(kim, { date: '2099-01-01', s: '10:00' })), /날짜/); ok('미래 날짜 거부');
 await throws(as(kim, () => ins(kim, { date: '2000-01-01', s: '10:00' })), /날짜/); ok('1년 넘은 날짜 거부');
-await throws(as(kim, () => ins(kim)), /unique|duplicate|row-level/i); ok('같은 기록 중복 거부'); // photo_path 랜덤이라 시간 중복으로 걸림
+await throws(as(kim, () => ins(kim)), /unique|duplicate|row-level/i); ok('같은 기록 중복 거부'); // 사진 경로가 랜덤이라 시간 중복으로 걸림
 await as(lee, () => ins(lee, { km: 12 }));
 assert.equal((await as(kim, () => q('select * from runs'))).length, 2); ok('내 기록만 보임');
 assert.equal((await as(kim, () => q('select * from profiles'))).length, 1); ok('내 프로필만 보임');
@@ -117,9 +126,33 @@ await throws(put(park, `${kim}/hack.jpg`), /row-level security/); ok('남의 폴
 assert.equal((await as(kim, () => q(`select * from storage.objects`))).length, 0); ok('남의 사진 못 봄');
 assert.equal((await as(cmd, () => q(`select * from storage.objects`))).length, 1); ok('관리자는 모든 사진 봄');
 // 확인된 기록의 사진은 본인이 못 지움
-const r2 = (await as(park, () => ins(park, { p: `${park}/p1.jpg` })))[0];
+const r2 = (await as(park, () => ins(park, { p: [`${park}/p1.jpg`] })))[0];
 await as(cmd, () => db.query(`update runs set verified=true where id=$1`, [r2.id]));
 assert.equal((await as(park, () => db.query(`delete from storage.objects where name=$1`, [`${park}/p1.jpg`]))).affectedRows, 0); ok('확인된 기록의 사진은 본인 삭제 불가');
 assert.equal((await as(cmd, () => db.query(`delete from storage.objects where name=$1`, [`${park}/p1.jpg`]))).affectedRows, 1); ok('관리자는 사진 삭제 가능');
+
+console.log('사진 3장 · 분기 보관');
+const ph = (uid, n, s) => Array.from({ length: n }, (_, i) => `${uid}/m${s}${i}.jpg`);
+const three = (await as(kim, () => ins(kim, { s: '11:00', e: '11:30', p: ph(kim, 3, 'a') })))[0];
+assert.equal(three.photos.length, 3); ok('사진 3장까지 저장');
+await throws(as(kim, () => ins(kim, { s: '12:00', e: '12:30', p: ph(kim, 4, 'b') })), /row-level security|check/i); ok('사진 4장은 거부');
+await throws(as(kim, () => ins(kim, { s: '13:00', e: '13:30', p: [] })), /row-level security/); ok('사진 0장은 거부');
+await throws(as(kim, () => ins(kim, { s: '14:00', e: '14:30', p: [`${kim}/ok.jpg`, `${lee}/no.jpg`] })), /row-level security/); ok('3장 중 1장이라도 남의 폴더면 거부');
+await throws(as(kim, () => ins(kim, { s: '15:00', e: '15:30', p: [`${kim}/ok.jpg`, null] })), /row-level security|null/i); ok('빈(null) 사진 항목 거부');
+// 확인된 기록의 사진(3장 중 어느 것이든)은 본인이 못 지움
+await put(kim, `${kim}/ma0.jpg`);
+await as(cmd, () => db.query(`update runs set verified=true where id=$1`, [three.id]));
+assert.equal((await as(kim, () => db.query(`delete from storage.objects where name=$1`, [`${kim}/ma0.jpg`]))).affectedRows, 0); ok('확인된 기록의 사진은 3장 중 어느 것도 본인 삭제 불가');
+// 분기 통계
+await db.exec(`insert into runs (user_id,date,start_time,end_time,km,photos,verified) values ('${park}','2026-02-10','06:00','06:30',4,array['${park}/q1.jpg','${park}/q2.jpg'],true)`).catch(() => {});
+const stats = await as(cmd, () => q(`select * from admin_archive_stats()`));
+assert.ok(stats.length >= 1 && Number(stats.reduce((a, x) => a + Number(x.n_runs), 0)) === (await q('select count(*)::int c from runs'))[0].c); ok('분기별 통계 합계 = 전체 기록 수');
+await throws(as(kim, () => q(`select * from admin_archive_stats()`)), /forbidden/); ok('소속원은 통계 불가');
+// 사진만 정리(관리자): 기록은 남고 사진 배열만 비워짐
+assert.equal((await as(cmd, () => db.query(`update runs set photos='{}' where id=$1`, [three.id]))).affectedRows, 1); ok('관리자는 사진만 비울 수 있음(기록 유지)');
+assert.equal((await as(kim, () => db.query(`update runs set photos='{}' where id=$1`, [three.id]))).affectedRows, 0); ok('소속원은 불가');
+// 기간 삭제(관리자)
+const del = await as(cmd, () => db.query(`delete from runs where date >= '2026-01-01' and date <= '2026-03-31'`));
+ok('관리자 기간 삭제 실행(' + del.affectedRows + '건)');
 
 console.log(`\n전체 통과: ${pass}개`);

@@ -39,12 +39,17 @@ async function register(w, u, pw, name, code) {
   setv(w, ins[0], u); setv(w, ins[1], pw); setv(w, ins[2], name); setv(w, ins[3], code); submit(w); await sleep(700);
 }
 async function login(w, u, pw) { const ins = [...w.document.querySelectorAll('form input')]; setv(w, ins[0], u); setv(w, ins[1], pw); submit(w); await sleep(700); }
-async function addRun(w, s, e, km) {
+async function addRun(w, s, e, km, n = 1) {
   const f = [...w.document.querySelectorAll('input')];
   const [start, end] = f.filter((x) => x.type === 'time'), kmI = f.find((x) => x.type === 'number'), file = f.find((x) => x.type === 'file');
   setv(w, start, s); setv(w, end, e); setv(w, kmI, String(km));
-  Object.defineProperty(file, 'files', { value: [new w.File(['x'], 'nike.png', { type: 'image/png' })], configurable: true });
-  click(w, 'button', '저장'); await sleep(900);
+  await pickFiles(w, n);
+  click(w, 'button', '저장'); await sleep(900 + 300 * n);
+}
+async function pickFiles(w, n) {
+  const file = [...w.document.querySelectorAll('input')].find((x) => x.type === 'file');
+  Object.defineProperty(file, 'files', { value: Array.from({ length: n }, (_, i) => new w.File(['x'], `nike${i}.png`, { type: 'image/png' })), configurable: true });
+  file.dispatchEvent(new w.Event('change', { bubbles: true })); await sleep(60);
 }
 
 const code = (await be.db.query('select join_code from settings')).rows[0].join_code;
@@ -165,5 +170,83 @@ ok(left === 1 && be.files.size === 0, '소속원 삭제 → 기록·사진까지
 const gone = await lb.open();
 ok(/로그인/.test(txt(gone)) && !/기록 추가/.test(txt(gone)), '삭제된 사람의 폰은 로그인 화면으로');
 
+
+// ===== 새 기능: 사진 3장 · 검색 · 3개월 보관 =====
+console.log('\n--- 사진 3장 / 검색 / 3개월 보관 ---');
+{
+  const before = be.files.size;
+  await pickFiles(k2, 4);
+  ok(/최대 3장/.test(txt(k2)) && k2.document.querySelectorAll('.pvi').length === 3, '사진 4장 고르면 3장만 담김 + 안내');
+  k2.document.querySelector('.pvi .x').click(); await sleep(30);
+  ok(k2.document.querySelectorAll('.pvi').length === 2, '미리보기에서 사진 빼기');
+  await pickFiles(k2, 1);
+  ok(k2.document.querySelectorAll('.pvi').length === 3, '추가로 더 골라 3장 채우기');
+  const f = [...k2.document.querySelectorAll('input')];
+  setv(k2, f.filter((x) => x.type === 'time')[0], '07:00'); setv(k2, f.filter((x) => x.type === 'time')[1], '07:30'); setv(k2, f.find((x) => x.type === 'number'), '5');
+  click(k2, 'button', '저장'); await sleep(1800);
+  ok(/저장했어요/.test(txt(k2)) && k2.document.querySelectorAll('.run img.thumb').length === 3 && be.files.size === before + 3, '사진 3장 저장·썸네일 3개·저장소 3장');
+  k2.document.querySelector('.run img.thumb').click(); await sleep(50);
+  ok(k2.document.querySelector('.viewer img') && /1 \/ 3/.test(txt(k2)), '사진 크게 보기(1 / 3)');
+  k2.document.querySelector('.vnav.r').click(); ok(/2 \/ 3/.test(txt(k2)), '다음 사진으로 넘기기');
+  k2.document.querySelector('.ov').click();
+}
+// 관리자 검색
+click(adm, '.seg button', '검색'); await sleep(700);
+ok(adm.document.querySelectorAll('.run').length === 1 && /5km/.test(txt(adm)), '검색 탭: 처음엔 전체 기록 표시');
+const sIn = () => [...adm.document.querySelectorAll('form input')];
+setv(adm, sIn()[0], '김철'); adm.document.querySelector('form').dispatchEvent(new adm.Event('submit', { cancelable: true, bubbles: true })); await sleep(700);
+ok(adm.document.querySelectorAll('.run').length === 1, '이름 검색(김철) → 1건');
+setv(adm, sIn()[0], '없는사람'); adm.document.querySelector('form').dispatchEvent(new adm.Event('submit', { cancelable: true, bubbles: true })); await sleep(500);
+ok(/조건에 맞는 기록이 없어요/.test(txt(adm)), '없는 이름 → 결과 없음');
+setv(adm, sIn()[0], 'KIM'); const sel = adm.document.querySelector('select'); sel.value = 'verified'; adm.document.querySelector('form').dispatchEvent(new adm.Event('submit', { cancelable: true, bubbles: true })); await sleep(600);
+ok(/조건에 맞는 기록이 없어요/.test(txt(adm)), '아이디(대소문자 무관)+확인됨 조건 → 확인된 게 없어서 0건');
+sel.value = 'pending'; setv(adm, sIn()[3], '6'); adm.document.querySelector('form').dispatchEvent(new adm.Event('submit', { cancelable: true, bubbles: true })); await sleep(600);
+ok(/조건에 맞는 기록이 없어요/.test(txt(adm)), '최소 거리 6km → 5km 기록 제외');
+setv(adm, sIn()[3], '4'); setv(adm, sIn()[1], today); setv(adm, sIn()[2], today); adm.document.querySelector('form').dispatchEvent(new adm.Event('submit', { cancelable: true, bubbles: true })); await sleep(600);
+ok(adm.document.querySelectorAll('.run').length === 1, '기간+거리+대기 조건 → 1건');
+if (process.env.SNAP) fs.writeFileSync('/tmp/snap-search.html', adm.document.documentElement.outerHTML);
+const nDl = cb.store.downloads.length;
+click(adm, 'button', '이 조건 CSV'); await sleep(700);
+const scsv = cb.store.downloads.at(-1).buf.toString('utf8');
+ok(cb.store.downloads.length === nDl + 1 && /일병 김철수,kim,/.test(scsv) && /,3\r?\n?$/.test(scsv.trim()), '검색 결과 CSV(사진수 3)');
+click(adm, 'button', '조건 지우기'); await sleep(600);
+// 현황 탭 이름 찾기
+click(adm, '.seg button', '현황'); await sleep(600);
+{ const box = adm.document.querySelector('.searchbox input'); setv(adm, box, '없는'); await sleep(30);
+  ok([...adm.document.querySelectorAll('.mem')].every((e) => e.hidden) && /찾는 소속원이 없어요/.test(txt(adm)), '현황 탭 이름 찾기: 없는 이름');
+  setv(adm, box, 'kim'); await sleep(30);
+  ok([...adm.document.querySelectorAll('.mem')].some((e) => !e.hidden), '현황 탭 이름 찾기: 아이디로 찾음'); setv(adm, box, ''); }
+// 3개월 보관
+const kimId = (await be.db.query(`select id from profiles where username='kim'`)).rows[0].id;
+const kst = (ms) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Seoul' }).format(new Date(Date.now() - ms * 864e5));
+const oldDate = kst(200);
+const oldPaths = [`${kimId}/old1.jpg`, `${kimId}/old2.jpg`];
+for (const pth of oldPaths) { await be.db.query(`insert into storage.objects (bucket_id,name) values ('photos',$1)`, [pth]); be.files.set(pth, 1); }
+await be.db.query(`insert into runs (user_id,date,start_time,end_time,km,photos,verified) values ($1,$2,'06:00','06:30',4,$3,true)`, [kimId, oldDate, oldPaths]);
+click(adm, '.seg button', '보관'); await sleep(700);
+let qc = [...adm.document.querySelectorAll('.qcard')];
+ok(qc.length === 2 && /진행 중/.test(qc[0].textContent) && /지난 분기/.test(qc[1].textContent), '보관 탭: 분기 2개(진행 중·지난 분기)');
+ok(/기록 1건 · 사진 2장/.test(qc[1].textContent), '지난 분기 기록·사진 수 표시');
+ok([...qc[1].querySelectorAll('button')].filter((b) => /삭제/.test(b.textContent)).every((b) => b.disabled) && /먼저 CSV/.test(qc[1].textContent), 'CSV 받기 전엔 삭제 버튼 잠김');
+ok([...qc[0].querySelectorAll('button')].filter((b) => /삭제/.test(b.textContent)).every((b) => b.disabled) && /분기가 끝난 뒤/.test(qc[0].textContent), '진행 중인 분기는 삭제 불가');
+const d0 = cb.store.downloads.length;
+[...qc[1].querySelectorAll('button')].find((b) => /CSV/.test(b.textContent)).click(); await sleep(800);
+const qcsv = cb.store.downloads.at(-1).buf.toString('utf8');
+ok(cb.store.downloads.length === d0 + 1 && qcsv.includes(oldDate) && !qcsv.includes(today), '분기 CSV: 해당 분기 기록만 포함');
+qc = [...adm.document.querySelectorAll('.qcard')];
+const delBtns = [...qc[1].querySelectorAll('button')].filter((b) => /삭제/.test(b.textContent));
+ok(delBtns.length === 2 && delBtns.every((b) => !b.disabled), 'CSV 받은 뒤 삭제 버튼 켜짐');
+delBtns[0].click(); delBtns[0].click(); await sleep(1200);   // 사진만 삭제
+{ const r = (await be.db.query(`select photos from runs where date=$1`, [oldDate])).rows;
+  ok(r.length === 1 && r[0].photos.length === 0 && !be.files.has(oldPaths[0]) && !be.files.has(oldPaths[1]), '사진만 삭제: 기록은 남고 사진 2장은 사라짐'); }
+click(adm, '.seg button', '검색'); await sleep(700);
+ok(/사진 정리됨/.test(txt(adm)), '사진 정리된 기록은 "사진 정리됨" 표시');
+click(adm, '.seg button', '보관'); await sleep(700);
+qc = [...adm.document.querySelectorAll('.qcard')];
+{ const b = [...qc[1].querySelectorAll('button')].filter((x) => /삭제/.test(x.textContent))[1]; b.click(); b.click(); await sleep(1200); }
+ok((await be.db.query(`select count(*)::int c from runs where date=$1`, [oldDate])).rows[0].c === 0, '기록+사진 삭제: 해당 분기 기록 삭제');
+ok((await be.db.query(`select count(*)::int c from runs`)).rows[0].c === 1, '다른 분기(이번 분기) 기록은 그대로');
+
+if (process.env.SNAP) { fs.writeFileSync('/tmp/snap-archive.html', adm.document.documentElement.outerHTML); fs.writeFileSync('/tmp/snap-member.html', k2.document.documentElement.outerHTML); }
 console.log(failed ? `\n실패 ${failed}건` : '\n전체 통과');
 process.exit(failed ? 1 : 0);

@@ -65,12 +65,24 @@ create table if not exists public.runs (
   end_time   text not null check (end_time   ~ '^([01][0-9]|2[0-3]):[0-5][0-9]$'),
   sec        int  not null default 0,
   km         numeric(6,2) not null check (km >= 0.1 and km <= 200),
-  photo_path text not null,
+  photos     text[] not null default '{}' check (cardinality(photos) <= 3),   -- 증빙 사진 1~3장 (기간 정리 후엔 비어 있을 수 있음)
   verified   boolean not null default false,
   created_at timestamptz not null default now(),
   check (start_time <> end_time),
   unique (user_id, date, start_time, end_time)
 );
+-- (이미 v1 로 설치했다면) 사진 1장 → 최대 3장 구조로 옮김. 여러 번 실행해도 안전함.
+do $$ begin
+  if exists (select 1 from information_schema.columns where table_schema = 'public' and table_name = 'runs' and column_name = 'photo_path') then
+    alter table public.runs add column if not exists photos text[] not null default '{}' check (cardinality(photos) <= 3);
+    update public.runs set photos = array[photo_path] where photos = '{}' and photo_path is not null;
+    drop policy if exists runs_insert on public.runs;
+    drop policy if exists photos_delete on storage.objects;
+    alter table public.runs drop column photo_path;
+  end if;
+end $$;
+
+create index if not exists runs_date on public.runs (date);
 create index if not exists runs_user_date on public.runs (user_id, date desc);
 create index if not exists runs_pending   on public.runs (created_at desc) where not verified;
 
@@ -109,9 +121,16 @@ drop policy if exists runs_select on public.runs;
 create policy runs_select on public.runs for select to authenticated
   using (user_id = auth.uid() or public.is_admin());
 
+-- 사진 1~3장이고 모두 본인 폴더(내 id/...)의 파일이어야 함
+create or replace function public.photos_ok(p text[]) returns boolean
+language sql stable set search_path = public as $$
+  select coalesce(cardinality(p), 0) between 1 and 3
+     and not exists (select 1 from unnest(p) x where coalesce(x not like auth.uid()::text || '/%', true));
+$$;
+
 drop policy if exists runs_insert on public.runs;
 create policy runs_insert on public.runs for insert to authenticated
-  with check (user_id = auth.uid() and verified = false and photo_path like auth.uid()::text || '/%');
+  with check (user_id = auth.uid() and verified = false and public.photos_ok(photos));
 
 drop policy if exists runs_delete on public.runs;
 create policy runs_delete on public.runs for delete to authenticated
@@ -140,7 +159,7 @@ create policy photos_delete on storage.objects for delete to authenticated
   using (bucket_id = 'photos' and (
     public.is_admin()
     or ((storage.foldername(name))[1] = auth.uid()::text
-        and not exists (select 1 from public.runs r where r.photo_path = name and r.verified))
+        and not exists (select 1 from public.runs r where name = any(r.photos) and r.verified))
   ));
 
 -- ---------- 함수 ----------
@@ -173,6 +192,17 @@ begin
     order by coalesce(sum(r.km), 0) desc, coalesce(sum(r.sec), 0) desc, p.name;
 end $$;
 
+-- 3개월(분기)별 기록·사진 수: 설정 탭의 '데이터 보관' 에서 씀
+create or replace function public.admin_archive_stats()
+returns table (q_start date, n_runs bigint, n_photos bigint)
+language plpgsql stable security definer set search_path = public as $$
+begin
+  if not public.is_admin() then raise exception 'forbidden'; end if;
+  return query
+    select date_trunc('quarter', r.date)::date, count(*), coalesce(sum(cardinality(r.photos)), 0)::bigint
+    from public.runs r group by 1 order by 1;
+end $$;
+
 create or replace function public.admin_reset_password(p_id uuid, p_pw text) returns void
 language plpgsql security definer set search_path = public, extensions as $$
 begin
@@ -192,9 +222,10 @@ begin
 end $$;
 
 revoke all on function public.join_open(), public.ping(), public.is_admin(),
-  public.admin_summary(date), public.admin_reset_password(uuid, text), public.admin_delete_user(uuid) from public, anon;
+  public.admin_summary(date), public.admin_archive_stats(), public.photos_ok(text[]),
+  public.admin_reset_password(uuid, text), public.admin_delete_user(uuid) from public, anon;
 grant execute on function public.join_open(), public.ping() to anon, authenticated;
-grant execute on function public.is_admin(), public.admin_summary(date),
+grant execute on function public.is_admin(), public.admin_summary(date), public.admin_archive_stats(), public.photos_ok(text[]),
   public.admin_reset_password(uuid, text), public.admin_delete_user(uuid) to authenticated;
 
 -- ============================================================

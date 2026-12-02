@@ -2,7 +2,7 @@
 'use strict';
 var root = document.getElementById('root');
 var DAYS = ['일', '월', '화', '수', '목', '금', '토'];
-var S = { me: null, maxMembers: 40, period: 'month', tab: 'status', open: null, runs: [], busy: false };
+var S = { me: null, maxMembers: 40, period: 'month', tab: 'status', open: null, runs: [], busy: false, mq: '', sf: null, saved: {} };
 
 /* ---------- helpers ---------- */
 function h(tag, attrs) {
@@ -58,7 +58,21 @@ function overlay(node) {
   function key(e) { if (e.key === 'Escape') close(); }
   document.addEventListener('keydown', key); document.body.append(ov); return close;
 }
-function openPhoto(src) { overlay(h('img', { src: src, alt: '증빙 사진' })); }
+function openPhotos(srcs, idx) {
+  var i = idx || 0, img = h('img', { alt: '증빙 사진' }), cnt = h('div', { class: 'vcount' });
+  var many = srcs.length > 1;
+  var left = h('button', { class: 'vnav l', type: 'button', 'aria-label': '이전 사진', hidden: !many, onclick: function (e) { e.stopPropagation(); go(-1); } }, '‹');
+  var right = h('button', { class: 'vnav r', type: 'button', 'aria-label': '다음 사진', hidden: !many, onclick: function (e) { e.stopPropagation(); go(1); } }, '›');
+  function draw() { img.src = srcs[i]; cnt.textContent = many ? (i + 1) + ' / ' + srcs.length : ''; }
+  function go(d) { i = (i + d + srcs.length) % srcs.length; draw(); }
+  var node = h('div', { class: 'viewer' }, img, left, right, cnt);
+  function key(e) {
+    if (!document.body.contains(node)) { document.removeEventListener('keydown', key); return; }
+    if (e.key === 'ArrowLeft' && many) go(-1); else if (e.key === 'ArrowRight' && many) go(1);
+  }
+  document.addEventListener('keydown', key);
+  draw(); overlay(node);
+}
 function setStatus(el, msg, kind) { el.textContent = msg || ''; el.className = 'status' + (kind ? ' ' + kind : ''); }
 function confirmBtn(label, onYes, cls) {
   var b = h('button', { class: 'btn sm ' + (cls || 'ghost') }, label), armed = false, t;
@@ -123,21 +137,28 @@ function changePassword() {
   close = modal('비밀번호 변경', [h('label', null, '현재 비밀번호', oldp), h('label', null, '새 비밀번호 (6자 이상)', newp), go, st,
     h('button', { class: 'btn ghost block', style: 'margin-top:8px', onclick: function () { close(); } }, '닫기')]);
 }
-function photoThumb(r) {
-  var img = h('img', { class: 'thumb', loading: 'lazy', alt: '증빙' });
-  window.Data.photoUrl(r.photo).then(function (src) {
-    img.src = src;
-    img.addEventListener('click', function () { openPhoto(src); });
-  }).catch(function () { img.replaceWith(h('span', { class: 'mute sm' }, '사진 없음')); });
-  img.addEventListener('error', function () { img.replaceWith(h('span', { class: 'mute sm' }, '사진 없음')); });
-  return img;
+function photoThumbs(r) {
+  var box = h('div', { class: 'thumbs' });
+  if (!r.photos.length) { box.append(h('span', { class: 'mute sm' }, '사진 정리됨')); return box; }
+  var urls = [];
+  r.photos.forEach(function (p, i) {
+    var img = h('img', { class: 'thumb', loading: 'lazy', alt: '증빙 ' + (i + 1) });
+    function gone() { img.replaceWith(h('span', { class: 'mute sm' }, '사진 없음')); }
+    box.append(img);
+    window.Data.photoUrl(p).then(function (src) {
+      urls[i] = src; img.src = src;
+      img.addEventListener('click', function () { var list = urls.filter(Boolean); openPhotos(list, list.indexOf(src)); });
+    }).catch(gone);
+    img.addEventListener('error', gone);
+  });
+  return box;
 }
 // opts: admin (확인/삭제 관리자용), name (이름 표시), onChange
 function runCard(r, opts) {
   opts = opts || {};
   var flag = opts.admin ? flagOf(r) : '';
   var pace = fmtPace(r.sec, r.km);
-  var right = h('div', { class: 'ra' }, photoThumb(r));
+  var right = h('div', { class: 'ra' }, photoThumbs(r));
   if (opts.admin) {
     right.append(h('button', { class: 'btn sm' + (r.verified ? '' : ' ghost'), onclick: function () {
       api('/api/admin/runs/' + r.id + '/verify', { method: 'POST', body: { ok: !r.verified } }).then(opts.onChange).catch(function (e) { flash(e.message); });
@@ -193,31 +214,45 @@ function renderMember() {
   var date = h('input', { type: 'date', value: today(), max: today() });
   var start = h('input', { type: 'time' }), end = h('input', { type: 'time' });
   var km = h('input', { type: 'number', step: '0.01', min: '0.1', max: '200', inputmode: 'decimal', placeholder: '예: 5.2' });
-  var file = h('input', { type: 'file', accept: 'image/*' });
-  var dur = h('div', { class: 'dur' }), prev = h('img', { class: 'prev', alt: '미리보기', hidden: true });
+  var pick = h('input', { type: 'file', accept: 'image/*', multiple: true });
+  var files = [], urls = [], pv = h('div', { class: 'pv' }), pcount = h('div', { class: 'mute sm' });
+  var dur = h('div', { class: 'dur' });
   var st = h('div', { class: 'status', role: 'status' });
   var save = h('button', { class: 'btn block', type: 'button' }, '저장');
   var summary = h('div'), list = h('div');
   function upd() { var m = durOf(start.value, end.value); dur.textContent = m ? '운동 시간: ' + fmtTot(m * 60) : ''; }
   start.addEventListener('input', upd); end.addEventListener('input', upd);
-  file.addEventListener('change', function () {
-    var f = file.files[0];
-    if (prev.src && prev.src.indexOf('blob:') === 0) URL.revokeObjectURL(prev.src);
-    if (f) { prev.src = URL.createObjectURL(f); prev.hidden = false; } else prev.hidden = true;
+  function drawPrev() {
+    urls.forEach(function (u) { URL.revokeObjectURL(u); });
+    urls = files.map(function (f) { return URL.createObjectURL(f); });
+    put(pv, files.map(function (f, i) {
+      return h('div', { class: 'pvi' }, h('img', { src: urls[i], alt: '미리보기 ' + (i + 1) }),
+        h('button', { type: 'button', class: 'x', 'aria-label': '이 사진 빼기', onclick: function () { files.splice(i, 1); drawPrev(); } }, '×'));
+    }));
+    pcount.textContent = files.length + ' / 3장 (한 번에 여러 장 고를 수 있어요)';
+  }
+  pick.addEventListener('change', function () {
+    var added = [].slice.call(pick.files || []), room = 3 - files.length;
+    files = files.concat(added.slice(0, Math.max(0, room)));
+    if (added.length > room) setStatus(st, '사진은 최대 3장까지예요. 넘는 사진은 뺐어요.', 'err'); else setStatus(st, '');
+    try { pick.value = ''; } catch (e) {}
+    drawPrev();
   });
+  drawPrev();
   save.addEventListener('click', async function () {
     if (S.busy) return;
-    var f = file.files[0], m = durOf(start.value, end.value);
+    var m = durOf(start.value, end.value);
     if (!date.value || !start.value || !end.value) return setStatus(st, '날짜와 시작/종료 시각을 입력하세요.', 'err');
     if (!m) return setStatus(st, '시작과 종료 시각이 같아요.', 'err');
     var k = parseFloat(String(km.value).replace(',', '.'));
     if (!(k >= 0.1)) return setStatus(st, '런닝앱에 나온 거리를 km로 입력하세요. (예: 5.2)', 'err');
-    if (!f) return setStatus(st, '런닝앱 결과 화면 캡처를 첨부하세요.', 'err');
+    if (!files.length) return setStatus(st, '런닝앱 결과 화면 캡처를 첨부하세요. (최대 3장)', 'err');
     S.busy = true; save.disabled = true; setStatus(st, '사진 올리는 중…');
     try {
-      var photo = await photoData(f);
-      await api('/api/runs', { method: 'POST', body: { date: date.value, start: start.value, end: end.value, km: k, photo: photo } });
-      start.value = ''; end.value = ''; km.value = ''; file.value = ''; prev.hidden = true; upd();
+      var shots = [];
+      for (var i = 0; i < files.length; i++) shots.push(await photoData(files[i]));
+      await api('/api/runs', { method: 'POST', body: { date: date.value, start: start.value, end: end.value, km: k, photos: shots } });
+      start.value = ''; end.value = ''; km.value = ''; files = []; drawPrev(); upd();
       setStatus(st, '저장했어요 ✔', 'ok'); await load();
     } catch (e) { setStatus(st, e.message, 'err'); }
     finally { S.busy = false; save.disabled = false; }
@@ -230,17 +265,17 @@ function renderMember() {
       h('div', null, h('div', { class: 'k' }, '전체'), h('div', { class: 'v' }, sumLine(S.runs))))));
     put(list, S.runs.length ? S.runs.map(function (r) { return runCard(r, { onChange: load }); }) : h('div', { class: 'empty' }, '아직 기록이 없어요. 위에서 첫 기록을 추가해 보세요.'));
   }
-  put(root, topBar(),
-    h('div', { class: 'card' },
+  put(root, topBar(), h('div', { class: 'mgrid' },
+    h('div', { class: 'card formcard' },
       h('h2', null, '런닝 기록 추가'),
       h('div', { class: 'mute sm', style: 'margin-bottom:10px' }, '나이키 런닝앱 등 기록 앱의 결과 화면을 보고 그대로 입력하고, 그 화면을 캡처해 첨부하세요.'),
       h('label', null, '날짜', date),
       h('div', { class: 'row2' }, h('label', null, '시작 시각', start), h('label', null, '종료 시각', end)),
       dur,
       h('label', null, '거리 (km)', km),
-      h('label', null, '증빙 사진 (필수) — 런닝앱 결과 화면 캡처', file), prev,
+      h('label', null, '증빙 사진 (필수, 최대 3장) — 런닝앱 결과 화면 캡처', pick), pv, pcount,
       save, st),
-    summary, list);
+    h('div', { class: 'mright' }, summary, list)));
   load();
 }
 
@@ -249,11 +284,11 @@ function renderAdmin() {
   var body = h('div');
   var tabs = h('div', { class: 'seg' });
   function drawTabs() {
-    put(tabs, [['status', '현황'], ['pending', '검수'], ['settings', '설정']].map(function (t) {
+    put(tabs, [['status', '현황'], ['pending', '검수'], ['search', '검색'], ['archive', '보관'], ['settings', '설정']].map(function (t) {
       return h('button', { class: S.tab === t[0] ? 'on' : '', onclick: function () { S.tab = t[0]; S.open = null; drawTabs(); show(); } }, t[1]);
     }));
   }
-  function show() { put(body, h('div', { class: 'empty' }, '불러오는 중…')); ({ status: tabStatus, pending: tabPending, settings: tabSettings })[S.tab](body).catch(function (e) { put(body, h('div', { class: 'notice' }, e.message)); }); }
+  function show() { put(body, h('div', { class: 'empty' }, '불러오는 중…')); ({ status: tabStatus, pending: tabPending, search: tabSearch, archive: tabArchive, settings: tabSettings })[S.tab](body).catch(function (e) { put(body, h('div', { class: 'notice' }, e.message)); }); }
   put(root, topBar(), tabs, body);
   drawTabs(); show();
 }
@@ -272,29 +307,111 @@ async function tabStatus(box) {
       h('div', null, h('div', { class: 'k' }, '합계'), h('div', { class: 'v' }, tot.n + '회 · ' + fmtTot(tot.sec) + ' · ' + fmtKm(tot.km)))),
       h('div', { class: 'sm mute', style: 'margin-top:8px' }, '확인 대기 ' + tot.unv + '건')),
     h('div', { class: 'bar' },
-      h('button', { class: 'btn sm ghost', onclick: function () { window.Data.exportCsv(S.period).catch(function (e) { flash(e.message); }); } }, '📋 엑셀(CSV) 받기'),
+      h('button', { class: 'btn sm ghost', onclick: function () { window.Data.exportCsv(S.period).catch(function (e) { flash(e.message); }); } }, '📋 ' + label + ' 엑셀(CSV) 받기'),
       h('button', { class: 'btn sm ghost', onclick: function () { window.Data.exportJson().catch(function (e) { flash(e.message); }); } }, '💾 전체 백업(JSON)'))];
+  var nameIn = h('input', { type: 'text', value: S.mq, placeholder: '🔎 이름·아이디로 찾기', autocapitalize: 'none', 'aria-label': '소속원 찾기' });
+  var none = h('div', { class: 'empty', hidden: true }, '찾는 소속원이 없어요.');
+  function applyFilter() {
+    S.mq = nameIn.value.trim().toLowerCase(); var any = false;
+    [].forEach.call(box.querySelectorAll('.mem'), function (el) { var hit = !S.mq || el.getAttribute('data-k').indexOf(S.mq) >= 0; el.hidden = !hit; if (hit) any = true; });
+    none.hidden = any || !m.length;
+  }
+  nameIn.addEventListener('input', applyFilter);
+  out.push(h('div', { class: 'searchbox' }, nameIn), none);
   if (!m.length) out.push(h('div', { class: 'empty' }, '아직 가입한 소속원이 없어요. 설정 탭에서 가입 코드를 확인해 알려 주세요.'));
+  var memList = h('div', { class: 'memlist' }); out.push(memList);
   m.forEach(function (x) {
-    var isOpen = S.open === x.id;
-    out.push(h('button', { class: 'mhead', onclick: function () { S.open = isOpen ? null : x.id; tabStatus(box); } },
+    var isOpen = S.open === x.id, item = h('div', { class: 'mem', 'data-k': (x.name + ' ' + x.username).toLowerCase() });
+    memList.append(item);
+    item.append(h('button', { class: 'mhead', onclick: function () { S.open = isOpen ? null : x.id; tabStatus(box); } },
       h('span', { class: 'n' }, (isOpen ? '▾ ' : '▸ ') + x.name),
       h('span', { class: 's' }, x.n + '회 · ' + fmtTot(x.sec) + ' · ' + fmtKm(x.km), x.last ? h('div', null, '최근 ' + fmtDate(x.last)) : null, x.unverified ? h('div', { class: 'flag' }, '미확인 ' + x.unverified + '건') : null)));
     if (isOpen) {
       var wrap = h('div', { class: 'mbody' }, h('div', { class: 'empty' }, '불러오는 중…'));
-      out.push(wrap);
+      item.append(wrap);
       api('/api/admin/runs?user=' + x.id + '&period=' + S.period).then(function (j) {
         put(wrap, j.runs.length ? j.runs.map(function (r) { return runCard(r, { admin: true, onChange: function () { tabStatus(box); } }); }) : h('div', { class: 'empty' }, '이 기간에 기록이 없어요.'));
       }).catch(function (e) { put(wrap, h('div', { class: 'notice' }, e.message)); });
     }
   });
   put(box, out);
+  if (S.mq) applyFilter();
 }
 async function tabPending(box) {
   var j = await api('/api/admin/pending');
   if (!j.runs.length) { put(box, h('div', { class: 'empty' }, '확인 대기 중인 기록이 없어요 👍')); return; }
   put(box, h('div', { class: 'notice' }, '사진(런닝앱 화면)을 눌러 크게 보고, 입력한 거리·시간과 맞으면 [확인]을 누르세요. ' + (j.runs.length >= 200 ? '(최근 200건)' : '')),
     j.runs.map(function (r) { return runCard(r, { admin: true, name: r.name, onChange: function () { tabPending(box); } }); }));
+}
+async function tabSearch(box) {
+  var F = S.sf || (S.sf = { q: '', from: '', to: '', status: '', minKm: '' });
+  var q = h('input', { type: 'text', value: F.q, placeholder: '이름 또는 아이디', autocapitalize: 'none' });
+  var from = h('input', { type: 'date', value: F.from }), to = h('input', { type: 'date', value: F.to });
+  var status = h('select', { 'aria-label': '확인 상태' }, [['', '전체'], ['pending', '확인 대기'], ['verified', '확인됨']].map(function (o) { return h('option', { value: o[0], selected: F.status === o[0] }, o[1]); }));
+  var minKm = h('input', { type: 'number', step: '0.1', min: '0', inputmode: 'decimal', value: F.minKm, placeholder: '예: 5' });
+  var list = h('div', { class: 'list' }), info = h('div', { class: 'mute sm', style: 'margin:4px 0 10px' });
+  var moreBtn = h('button', { class: 'btn ghost block', type: 'button', hidden: true }, '더 보기');
+  var shown = [], offset = 0, seq = 0;
+  function read() { F.q = q.value; F.from = from.value; F.to = to.value; F.status = status.value; F.minKm = minKm.value; return F; }
+  function qs(off) { var u = new URLSearchParams(); ['q', 'from', 'to', 'status', 'minKm'].forEach(function (k) { u.set(k, F[k]); }); u.set('offset', off); return u.toString(); }
+  async function run(reset) {
+    read();
+    if (F.from && F.to && F.from > F.to) { put(list, h('div', { class: 'notice' }, '시작일이 종료일보다 늦어요.')); return; }
+    var my = ++seq;
+    if (reset) { shown = []; offset = 0; put(list, h('div', { class: 'empty' }, '검색 중…')); }
+    var j;
+    try { j = await api('/api/admin/search?' + qs(offset)); } catch (e) { put(list, h('div', { class: 'notice' }, e.message)); return; }
+    if (my !== seq) return;
+    shown = shown.concat(j.runs); offset += j.runs.length;
+    put(list, shown.length ? shown.map(function (r) { return runCard(r, { admin: true, name: r.name, onChange: function () { run(true); } }); }) : h('div', { class: 'empty' }, '조건에 맞는 기록이 없어요.'));
+    var t = sumOf(shown);
+    info.textContent = shown.length ? '불러온 기록 ' + t.n + '건 · ' + fmtTot(t.sec) + ' · ' + fmtKm(t.km) + (j.hasMore ? ' (더 있어요)' : '') : '';
+    moreBtn.hidden = !j.hasMore;
+  }
+  moreBtn.addEventListener('click', function () { run(false); });
+  var form = h('form', { class: 'card', onsubmit: function (e) { e.preventDefault(); run(true); } },
+    h('h2', null, '기록 검색'),
+    h('label', null, '이름 · 아이디', q),
+    h('div', { class: 'row2' }, h('label', null, '시작일', from), h('label', null, '종료일', to)),
+    h('div', { class: 'row2' }, h('label', null, '확인 상태', status), h('label', null, '최소 거리 (km)', minKm)),
+    h('div', { class: 'bar' },
+      h('button', { class: 'btn sm', type: 'submit' }, '🔎 검색'),
+      h('button', { class: 'btn sm ghost', type: 'button', onclick: function () { S.sf = null; tabSearch(box); } }, '조건 지우기'),
+      h('button', { class: 'btn sm ghost', type: 'button', onclick: function () {
+        window.Data.exportSearch(read()).then(function (n) { flash('검색 결과 ' + n + '건을 CSV로 받았어요'); }).catch(function (e) { flash(e.message); });
+      } }, '📋 이 조건 CSV 받기')));
+  put(box, form, info, list, moreBtn);
+  run(true);
+}
+function qLabel(s) { var m = +s.slice(5, 7); return s.slice(0, 4) + '년 ' + ((m - 1) / 3 + 1) + '분기 (' + m + '~' + (m + 2) + '월)'; }
+async function tabArchive(box) {
+  var j = await api('/api/admin/archive'), qs = j.quarters.slice().reverse();
+  function purge(x, mode) {
+    return function () {
+      flash('정리 중… 잠시만 기다려 주세요');
+      api('/api/admin/archive/purge', { method: 'POST', body: { from: x.start, to: x.end, mode: mode } })
+        .then(function (r) { flash(r.runs + '건 정리 · 사진 ' + r.photos + '장 삭제'); tabArchive(box); })
+        .catch(function (e) { flash(e.message); tabArchive(box); });
+    };
+  }
+  var rows = qs.map(function (x) {
+    var saved = !!S.saved[x.start], can = x.closed && saved;
+    return h('div', { class: 'card qcard' },
+      h('div', { style: 'display:flex;justify-content:space-between;gap:8px;align-items:baseline' },
+        h('b', null, qLabel(x.start)), h('span', { class: 'sm ' + (x.closed ? 'mute' : 'ok-badge') }, x.closed ? '지난 분기' : '진행 중')),
+      h('div', { class: 'mute sm', style: 'margin:4px 0 10px' }, '기록 ' + x.runs + '건 · 사진 ' + x.photos + '장'),
+      h('div', { class: 'bar' },
+        h('button', { class: 'btn sm' + (saved ? ' ghost' : ''), type: 'button', onclick: function () {
+          window.Data.exportRange(x.start, x.end).then(function (n) { S.saved[x.start] = true; flash(n + '건 CSV를 받았어요'); tabArchive(box); }).catch(function (e) { flash(e.message); });
+        } }, saved ? '✔ CSV 받음 (다시 받기)' : '📋 1. CSV 받기'),
+        can ? confirmBtn('2. 사진만 삭제', purge(x, 'photos')) : h('button', { class: 'btn sm ghost', type: 'button', disabled: true }, '2. 사진만 삭제'),
+        can ? confirmBtn('2. 기록+사진 삭제', purge(x, 'all'), 'ghost') : h('button', { class: 'btn sm ghost', type: 'button', disabled: true }, '2. 기록+사진 삭제')),
+      !x.closed ? h('div', { class: 'sm mute' }, '분기가 끝난 뒤에 삭제할 수 있어요.') : !saved ? h('div', { class: 'sm mute' }, '먼저 CSV를 받아야 삭제 버튼이 켜져요.') : null);
+  });
+  put(box,
+    h('div', { class: 'notice' }, '3개월(분기)마다: ① CSV를 받아 보관 → ② 사진만 삭제(기록·누적 거리는 남음) 또는 기록까지 삭제. 삭제하면 되돌릴 수 없어요.'),
+    h('div', { class: 'bar' }, h('button', { class: 'btn sm ghost', onclick: function () { window.Data.exportJson().catch(function (e) { flash(e.message); }); } }, '💾 전체 백업(JSON)')),
+    rows.length ? h('div', { class: 'qgrid' }, rows) : h('div', { class: 'empty' }, '아직 기록이 없어요.'));
 }
 async function tabSettings(box) {
   var s = await api('/api/admin/settings'), u = await api('/api/admin/users');

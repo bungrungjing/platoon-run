@@ -74,10 +74,10 @@ create extension if not exists pgcrypto with schema extensions;`);
         rest = rest.split(',').map((s) => s.trim()).filter(Boolean).map((c) => (c === '*' ? 't.*' : 't.' + c));
         return rest.concat(parts).join(', ');
       };
-      const whereSql = () => (st.where.length ? ' where ' + st.where.map(([c, o, v]) => `t.${c} ${o} ${p(v)}`).join(' and ') : '');
+      const whereSql = () => (st.where.length ? ' where ' + st.where.map(([c, o, v]) => (o === 'in' ? `t.${c} = any(${p(v)})` : `t.${c} ${o} ${p(v)}`)).join(' and ') : '');
       const api = {
         select(cols = '*') { if (st.op === 'select') st.cols = cols; else { st.ret = true; st.cols = cols; } return api; },
-        eq(c, v) { st.where.push([c, '=', v]); return api; }, gte(c, v) { st.where.push([c, '>=', v]); return api; },
+        eq(c, v) { st.where.push([c, '=', v]); return api; }, gte(c, v) { st.where.push([c, '>=', v]); return api; }, lte(c, v) { st.where.push([c, '<=', v]); return api; }, gt(c, v) { st.where.push([c, '>', v]); return api; }, in(c, v) { st.where.push([c, 'in', v]); return api; },
         order(c, o = {}) { st.order.push(`t.${c} ${o.ascending === false ? 'desc' : 'asc'}`); return api; },
         limit(n) { st.lim = n; return api; }, range(a, b) { st.range = [a, b]; return api; },
         maybeSingle() { st.single = 'maybe'; return api; }, single() { st.single = 'one'; return api; },
@@ -119,7 +119,7 @@ create extension if not exists pgcrypto with schema extensions;`);
         try {
           const r = await withRole(uid(), () => db.query(sql, keys.map((k) => args[k])));
           if (scalar.has(name)) return { data: Object.values(r.rows[0])[0], error: null };
-          return { data: name.startsWith('admin_summary') ? r.rows : null, error: null };
+          return { data: name.startsWith('admin_summary') || name === 'admin_archive_stats' ? r.rows : null, error: null };
         } catch (e) { return { data: null, error: perr(e), status: 400 }; }
       },
       storage: {
