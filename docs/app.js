@@ -291,6 +291,10 @@ function renderAdmin() {
   function show() { put(body, h('div', { class: 'empty' }, '불러오는 중…')); ({ status: tabStatus, pending: tabPending, search: tabSearch, archive: tabArchive, settings: tabSettings })[S.tab](body).catch(function (e) { put(body, h('div', { class: 'notice' }, e.message)); }); }
   put(root, topBar(), tabs, body);
   drawTabs(); show();
+  if (!S.autoDone) {            // 관리자가 앱을 열면 지난 분기(또는 지난 달) 사진을 조용히 자동 정리
+    S.autoDone = true;
+    api('/api/admin/autopurge', { method: 'POST' }).then(function (r) { if (r.photos) flash('지난 기간 사진 ' + r.photos + '장을 자동으로 정리했어요'); }).catch(function () {});
+  }
 }
 async function tabStatus(box) {
   var data = await api('/api/admin/summary?period=' + S.period);
@@ -385,7 +389,7 @@ async function tabSearch(box) {
 }
 function qLabel(s) { var m = +s.slice(5, 7); return s.slice(0, 4) + '년 ' + ((m - 1) / 3 + 1) + '분기 (' + m + '~' + (m + 2) + '월)'; }
 async function tabArchive(box) {
-  var j = await api('/api/admin/archive'), qs = j.quarters.slice().reverse();
+  var j = await api('/api/admin/archive'), cyc = (await api('/api/admin/settings')).photoCycle, qs = j.quarters.slice().reverse();
   function purge(x, mode) {
     return function () {
       flash('정리 중… 잠시만 기다려 주세요');
@@ -409,7 +413,8 @@ async function tabArchive(box) {
       !x.closed ? h('div', { class: 'sm mute' }, '분기가 끝난 뒤에 삭제할 수 있어요.') : !saved ? h('div', { class: 'sm mute' }, '먼저 CSV를 받아야 삭제 버튼이 켜져요.') : null);
   });
   put(box,
-    h('div', { class: 'notice' }, '3개월(분기)마다: ① CSV를 받아 보관 → ② 사진만 삭제(기록·누적 거리는 남음) 또는 기록까지 삭제. 삭제하면 되돌릴 수 없어요.'),
+    h('div', { class: 'notice' }, cyc === 'off' ? '사진 자동 정리: 꺼짐 (설정 탭에서 켤 수 있어요)' : '사진 자동 정리: 켜짐 — ' + (cyc === 'month' ? '매달' : '분기마다') + ' 끝난 기간의 사진을 관리자가 앱을 열 때 자동으로 지워요. (확인 처리된 기록의 사진만, 기록·거리는 남아요)'),
+    h('div', { class: 'notice' }, '직접 하려면 — 3개월(분기)마다: ① CSV를 받아 보관 → ② 사진만 삭제(기록·누적 거리는 남음) 또는 기록까지 삭제. 삭제하면 되돌릴 수 없어요.'),
     h('div', { class: 'bar' }, h('button', { class: 'btn sm ghost', onclick: function () { window.Data.exportJson().catch(function (e) { flash(e.message); }); } }, '💾 전체 백업(JSON)')),
     rows.length ? h('div', { class: 'qgrid' }, rows) : h('div', { class: 'empty' }, '아직 기록이 없어요.'));
 }
@@ -425,6 +430,11 @@ async function tabSettings(box) {
       h('button', { class: 'btn sm', onclick: function () { api('/api/admin/settings', { method: 'POST', body: { joinCode: codeIn.value } }).then(function () { setStatus(st, '코드를 바꿨어요', 'ok'); }).catch(function (e) { setStatus(st, e.message, 'err'); }); } }, '코드 변경'),
       h('button', { class: 'btn sm ghost', onclick: function () { api('/api/admin/settings', { method: 'POST', body: { regOpen: !s.regOpen } }).then(function () { tabSettings(box); }).catch(function (e) { setStatus(st, e.message, 'err'); }); } }, s.regOpen ? '가입 닫기' : '가입 열기')),
     h('div', { class: 'sm' }, '가입 상태: ' + (s.regOpen ? '열려 있음' : '닫힘')), st);
+  var cycSel = h('select', { 'aria-label': '사진 자동 정리 주기' }, [['quarter', '3개월(분기)마다 — 기본'], ['month', '매달 (사진이 많이 쌓일 때)'], ['off', '자동 정리 안 함']].map(function (o) { return h('option', { value: o[0], selected: s.photoCycle === o[0] }, o[1]); }));
+  var cycCard = h('div', { class: 'card' }, h('h2', null, '사진 자동 정리'),
+    h('div', { class: 'mute sm', style: 'margin-bottom:8px' }, '끝난 기간의 사진을 관리자가 앱을 열 때 자동으로 지워요. 확인 처리된 기록의 사진만 지우고, 기록(날짜·시간·거리)과 누적 순위는 그대로 남아요. 매일 3장씩 올리면 매달로 바꾸세요.'),
+    h('label', null, '정리 주기', cycSel),
+    h('button', { class: 'btn sm', onclick: function () { api('/api/admin/settings', { method: 'POST', body: { photoCycle: cycSel.value } }).then(function () { flash('저장했어요'); }).catch(function (e) { flash(e.message); }); } }, '저장'));
   var users = h('div', { class: 'card' }, h('h2', null, '소속원 ' + u.users.length + ' / ' + u.maxMembers + '명'),
     u.users.length ? u.users.map(function (x) {
       return h('div', { class: 'urow' },
@@ -433,7 +443,7 @@ async function tabSettings(box) {
           h('button', { class: 'btn sm ghost', onclick: function () { resetPw(x); } }, '비번 초기화'),
           confirmBtn('삭제', function () { api('/api/admin/users/' + x.id, { method: 'DELETE' }).then(function () { tabSettings(box); }).catch(function (e) { flash(e.message); }); })));
     }) : h('div', { class: 'empty' }, '가입한 소속원이 없어요.'));
-  put(box, codeCard, users, h('div', { class: 'sm mute' }, '소속원을 삭제하면 그 사람의 기록과 사진도 모두 지워져요.'));
+  put(box, codeCard, cycCard, users, h('div', { class: 'sm mute' }, '소속원을 삭제하면 그 사람의 기록과 사진도 모두 지워져요.'));
 }
 function resetPw(x) {
   var p = h('input', { type: 'text', autocomplete: 'off', placeholder: '새 임시 비밀번호 (6자 이상)' }), st = h('div', { class: 'status' }), close;

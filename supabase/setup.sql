@@ -12,6 +12,8 @@ create table if not exists public.settings (
   reg_open    boolean not null default true,
   max_members int     not null default 40 check (max_members between 1 and 200)
 );
+-- 사진 자동 정리 주기: quarter(분기 끝나면) / month(달이 끝나면) / off(안 함). 기록(숫자)은 지우지 않아요.
+alter table public.settings add column if not exists photo_cycle text not null default 'quarter' check (photo_cycle in ('quarter', 'month', 'off'));
 -- 가입 코드는 무작위 8자리로 시작합니다. 앱의 [설정] 탭에서 바꿀 수 있어요.
 insert into public.settings (join_code)
 values (upper(substr(md5(random()::text || clock_timestamp()::text), 1, 8)))
@@ -203,6 +205,18 @@ begin
     from public.runs r group by 1 order by 1;
 end $$;
 
+-- 자동 정리 대상: 확인이 끝났고 정리 기준일 이전이며 사진이 남은 기록 (200건씩)
+create or replace function public.admin_photo_candidates(p_before date)
+returns table (id bigint, photos text[])
+language plpgsql stable security definer set search_path = public as $$
+begin
+  if not public.is_admin() then raise exception 'forbidden'; end if;
+  return query
+    select r.id, r.photos from public.runs r
+    where r.verified and r.date < p_before and cardinality(r.photos) > 0
+    order by r.id limit 200;
+end $$;
+
 create or replace function public.admin_reset_password(p_id uuid, p_pw text) returns void
 language plpgsql security definer set search_path = public, extensions as $$
 begin
@@ -222,10 +236,10 @@ begin
 end $$;
 
 revoke all on function public.join_open(), public.ping(), public.is_admin(),
-  public.admin_summary(date), public.admin_archive_stats(), public.photos_ok(text[]),
+  public.admin_summary(date), public.admin_archive_stats(), public.photos_ok(text[]), public.admin_photo_candidates(date),
   public.admin_reset_password(uuid, text), public.admin_delete_user(uuid) from public, anon;
 grant execute on function public.join_open(), public.ping() to anon, authenticated;
-grant execute on function public.is_admin(), public.admin_summary(date), public.admin_archive_stats(), public.photos_ok(text[]),
+grant execute on function public.is_admin(), public.admin_summary(date), public.admin_archive_stats(), public.photos_ok(text[]), public.admin_photo_candidates(date),
   public.admin_reset_password(uuid, text), public.admin_delete_user(uuid) to authenticated;
 
 -- ============================================================

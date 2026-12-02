@@ -151,6 +151,18 @@ await throws(as(kim, () => q(`select * from admin_archive_stats()`)), /forbidden
 // 사진만 정리(관리자): 기록은 남고 사진 배열만 비워짐
 assert.equal((await as(cmd, () => db.query(`update runs set photos='{}' where id=$1`, [three.id]))).affectedRows, 1); ok('관리자는 사진만 비울 수 있음(기록 유지)');
 assert.equal((await as(kim, () => db.query(`update runs set photos='{}' where id=$1`, [three.id]))).affectedRows, 0); ok('소속원은 불가');
+// 자동 정리 후보: 확인됨 + 기준일 이전 + 사진 있음
+await db.exec(`insert into runs (user_id,date,start_time,end_time,km,photos,verified) values
+  ('${kim}', current_date - 100, '05:00','05:30',3, array['${kim}/c1.jpg'], true),
+  ('${kim}', current_date - 100, '05:40','06:10',3, array['${kim}/c2.jpg'], false),
+  ('${kim}', current_date - 100, '06:20','06:50',3, '{}', true)`);
+const cand = await as(cmd, () => q(`select * from admin_photo_candidates(current_date - 50)`));
+const mine = cand.filter((x) => x.photos.some((p) => p.startsWith(kim + '/c')));
+assert.equal(mine.length, 1); assert.deepEqual(mine[0].photos, [`${kim}/c1.jpg`]); ok('자동 정리 후보: 확인됨·사진 있는 기록만 (미확인·이미 비운 기록 제외)');
+assert.equal((await as(cmd, () => q(`select * from admin_photo_candidates(current_date - 400)`))).length, 0); ok('기준일 이후 기록은 후보 아님');
+await throws(as(kim, () => q(`select * from admin_photo_candidates(current_date)`)), /forbidden/); ok('소속원은 후보 목록 불가');
+assert.equal((await as(cmd, () => q(`select photo_cycle from settings`)))[0].photo_cycle, 'quarter'); ok('자동 정리 주기 기본값=분기');
+await throws(as(cmd, () => q(`update settings set photo_cycle='weekly'`)), /check/i); ok('이상한 주기 값 거부');
 // 기간 삭제(관리자)
 const del = await as(cmd, () => db.query(`delete from runs where date >= '2026-01-01' and date <= '2026-03-31'`));
 ok('관리자 기간 삭제 실행(' + del.affectedRows + '건)');

@@ -119,7 +119,7 @@ create extension if not exists pgcrypto with schema extensions;`);
         try {
           const r = await withRole(uid(), () => db.query(sql, keys.map((k) => args[k])));
           if (scalar.has(name)) return { data: Object.values(r.rows[0])[0], error: null };
-          return { data: name.startsWith('admin_summary') || name === 'admin_archive_stats' ? r.rows : null, error: null };
+          return { data: name.startsWith('admin_summary') || name === 'admin_archive_stats' || name === 'admin_photo_candidates' ? r.rows : null, error: null };
         } catch (e) { return { data: null, error: perr(e), status: 400 }; }
       },
       storage: {

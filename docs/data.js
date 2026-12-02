@@ -132,6 +132,7 @@ async function exportSearch(f) {
 /* ---- 3개월(분기) 단위 보관·정리 ---- */
 function quarterEnd(start) { var y = +start.slice(0, 4), m = +start.slice(5, 7) + 2, d = new Date(Date.UTC(y, m, 0)); return d.toISOString().slice(0, 10); }
 function currentQuarterStart() { var t = kstToday(), m = +t.slice(5, 7); return t.slice(0, 4) + '-' + pad(Math.floor((m - 1) / 3) * 3 + 1) + '-01'; }
+function monthStartKst() { return kstToday().slice(0, 8) + '01'; }
 function isDate(s) { return /^\d{4}-\d{2}-\d{2}$/.test(s || ''); }
 async function exportJson() {
   var rows = await allRuns('0001-01-01');
@@ -259,6 +260,21 @@ route('GET', /^\/api\/admin\/search$/, async function (m, q) {
   var rows = await searchRuns({ q: q.get('q'), from: q.get('from'), to: q.get('to'), status: q.get('status'), minKm: q.get('minKm') }, off, SEARCH_PAGE + 1);
   return { runs: rows.slice(0, SEARCH_PAGE).map(mapRun), hasMore: rows.length > SEARCH_PAGE };
 });
+route('POST', /^\/api\/admin\/autopurge$/, async function () {
+  var s = ck(await sb.from('settings').select('photo_cycle').single());
+  if (s.photo_cycle === 'off') return { runs: 0, photos: 0, cycle: 'off' };
+  var cutoff = s.photo_cycle === 'month' ? monthStartKst() : currentQuarterStart();
+  var nRuns = 0, nPhotos = 0;
+  for (var guard = 0; guard < 500; guard++) {
+    var rows = ck(await sb.rpc('admin_photo_candidates', { p_before: cutoff }));
+    if (!rows.length) break;
+    var paths = flat(rows), ids = rows.map(function (x) { return x.id; });
+    await removePhotosStrict(paths);
+    ck(await sb.from('runs').update({ photos: [] }).in('id', ids).select('id'));
+    nRuns += ids.length; nPhotos += paths.length;
+  }
+  return { runs: nRuns, photos: nPhotos, cycle: s.photo_cycle };
+});
 route('GET', /^\/api\/admin\/archive$/, async function () {
   var rows = ck(await sb.rpc('admin_archive_stats')), cur = currentQuarterStart();
   return { quarters: rows.map(function (x) { var s = String(x.q_start).slice(0, 10); return { start: s, end: quarterEnd(s), runs: Number(x.n_runs), photos: Number(x.n_photos), closed: s < cur }; }) };
@@ -302,8 +318,8 @@ route('DELETE', /^\/api\/admin\/users\/([0-9a-f-]{36})$/, async function (m) {
   return { ok: true };
 });
 route('GET', /^\/api\/admin\/settings$/, async function () {
-  var s = ck(await sb.from('settings').select('join_code,reg_open,max_members').single());
-  return { joinCode: s.join_code, regOpen: s.reg_open, maxMembers: s.max_members };
+  var s = ck(await sb.from('settings').select('join_code,reg_open,max_members,photo_cycle').single());
+  return { joinCode: s.join_code, regOpen: s.reg_open, maxMembers: s.max_members, photoCycle: s.photo_cycle };
 });
 route('POST', /^\/api\/admin\/settings$/, async function (m, q, b) {
   var patch = {};
@@ -313,6 +329,10 @@ route('POST', /^\/api\/admin\/settings$/, async function (m, q, b) {
     patch.join_code = c;
   }
   if (b.regOpen !== undefined) patch.reg_open = !!b.regOpen;
+  if (b.photoCycle !== undefined) {
+    if (['quarter', 'month', 'off'].indexOf(b.photoCycle) < 0) throw fail('정리 주기가 올바르지 않아요.');
+    patch.photo_cycle = b.photoCycle;
+  }
   ck(await sb.from('settings').update(patch).eq('id', 1));
   return { ok: true };
 });

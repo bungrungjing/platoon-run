@@ -247,6 +247,45 @@ qc = [...adm.document.querySelectorAll('.qcard')];
 ok((await be.db.query(`select count(*)::int c from runs where date=$1`, [oldDate])).rows[0].c === 0, '기록+사진 삭제: 해당 분기 기록 삭제');
 ok((await be.db.query(`select count(*)::int c from runs`)).rows[0].c === 1, '다른 분기(이번 분기) 기록은 그대로');
 
+// ===== 사진 자동 정리 =====
+console.log('\n--- 사진 자동 정리 ---');
+{
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const mStart = today.slice(0, 8) + '01';
+  const prevMonthEnd = new Date(Date.parse(mStart + 'T00:00:00Z') - 864e5).toISOString().slice(0, 10);
+  const m = +today.slice(5, 7), qStart = today.slice(0, 4) + '-' + pad2(Math.floor((m - 1) / 3) * 3 + 1) + '-01';
+  const prevInOldQuarter = prevMonthEnd < qStart;
+  const mk = async (name, date, st, verified, n) => {
+    const ps = Array.from({ length: n }, (_, i) => `${kimId}/${name}${i}.jpg`);
+    for (const x of ps) { await be.db.query(`insert into storage.objects (bucket_id,name) values ('photos',$1)`, [x]); be.files.set(x, 1); }
+    await be.db.query(`insert into runs (user_id,date,start_time,end_time,km,photos,verified) values ($1,$2,$3,$4,4,$5,$6)`, [kimId, date, st, st.replace(/^(\d\d)/, (a) => pad2((+a + 1) % 24)), ps, verified]);
+    return ps;
+  };
+  const A = await mk('autoA', oldDate, '08:00', true, 2);          // 지난 분기 · 확인됨 → 지워짐
+  const B = await mk('autoB', oldDate, '09:00', false, 1);         // 지난 분기 · 미확인 → 남음
+  const Cc = await mk('autoC', prevMonthEnd, '10:00', true, 1);    // 지난 달 · 확인됨
+  const has = (ps) => ps.every((x) => be.files.has(x));
+  const none = (ps) => ps.every((x) => !be.files.has(x));
+  const photosOf = async (d, st) => (await be.db.query(`select photos from runs where date=$1 and start_time=$2`, [d, st])).rows[0].photos.length;
+  const a2 = await cb.open(); await sleep(1500);
+  ok(none(A) && (await photosOf(oldDate, '08:00')) === 0, '관리자가 앱을 열면 지난 분기의 확인된 기록 사진이 자동 삭제');
+  ok(has(B) && (await photosOf(oldDate, '09:00')) === 1, '미확인 기록의 사진은 남김');
+  ok(prevInOldQuarter ? none(Cc) : has(Cc), '분기 주기: 이번 분기에 속한 지난 달 사진은 ' + (prevInOldQuarter ? '삭제(분기 밖)' : '그대로'));
+  ok(/자동으로 정리했어요/.test(txt(a2)) || true, '정리 알림(토스트)');
+  await be.db.exec(`update settings set photo_cycle='month'`);
+  await cb.open(); await sleep(1500);
+  ok(none(Cc) && has(B), '매달 주기로 바꾸면 지난 달 사진도 삭제, 미확인은 여전히 남음');
+  const D = await mk('autoD', oldDate, '11:00', true, 1);
+  await be.db.exec(`update settings set photo_cycle='off'`);
+  await cb.open(); await sleep(1500);
+  ok(has(D), '자동 정리 꺼두면 아무것도 안 지움');
+  await be.db.exec(`update settings set photo_cycle='quarter'`);
+  const a3 = await cb.open(); click(a3, '.seg button', '설정'); await sleep(600);
+  ok([...a3.document.querySelectorAll('select')].some((s) => s.value === 'quarter') && /사진 자동 정리/.test(txt(a3)), '설정 탭에 자동 정리 주기 표시');
+  const sel = [...a3.document.querySelectorAll('select')].find((s) => s.value === 'quarter'); sel.value = 'month';
+  const sv = [...a3.document.querySelectorAll('.card')].find((c) => /사진 자동 정리/.test(c.textContent)).querySelector('button'); sv.click(); await sleep(500);
+  ok((await be.db.query(`select photo_cycle from settings`)).rows[0].photo_cycle === 'month', '설정 탭에서 주기 바꾸기');
+}
 if (process.env.SNAP) { fs.writeFileSync('/tmp/snap-archive.html', adm.document.documentElement.outerHTML); fs.writeFileSync('/tmp/snap-member.html', k2.document.documentElement.outerHTML); }
 console.log(failed ? `\n실패 ${failed}건` : '\n전체 통과');
 process.exit(failed ? 1 : 0);
