@@ -91,10 +91,12 @@ async function allRuns(since, until) {
     from += step;
   }
 }
-function saveCsv(rows, name) {
+async function saveCsv(rows, name) {
+  var tot = {};     // 소대원별 누적 거리(전체 기간) — 모든 CSV에 같이 넣음
+  ck(await sb.rpc('admin_summary', { p_since: '0001-01-01' })).forEach(function (x) { tot[x.username] = Number(x.km); });
   rows.sort(function (a, b) { return (a.profiles.name + a.date + a.start_time).localeCompare(b.profiles.name + b.date + b.start_time, 'ko'); });
-  var lines = [['이름', '아이디', '날짜', '시작', '종료', '시간', '거리(km)', '확인', '사진수'].join(',')];
-  rows.forEach(function (r) { lines.push([r.profiles.name, r.profiles.username, r.date, r.start_time, r.end_time, clock(r.sec), Number(r.km), r.verified ? '확인' : '', (r.photos || []).length].map(csvCell).join(',')); });
+  var lines = [['이름', '아이디', '날짜', '시작', '종료', '시간', '거리(km)', '누적 거리(km)', '확인', '사진수'].join(',')];
+  rows.forEach(function (r) { lines.push([r.profiles.name, r.profiles.username, r.date, r.start_time, r.end_time, clock(r.sec), Number(r.km), Math.round((tot[r.profiles.username] || 0) * 100) / 100, r.verified ? '확인' : '', (r.photos || []).length].map(csvCell).join(',')); });
   download(name, lines.join('\r\n'), 'text/csv');
   return rows.length;
 }
@@ -134,6 +136,13 @@ function quarterEnd(start) { var y = +start.slice(0, 4), m = +start.slice(5, 7) 
 function currentQuarterStart() { var t = kstToday(), m = +t.slice(5, 7); return t.slice(0, 4) + '-' + pad(Math.floor((m - 1) / 3) * 3 + 1) + '-01'; }
 function monthStartKst() { return kstToday().slice(0, 8) + '01'; }
 function isDate(s) { return /^\d{4}-\d{2}-\d{2}$/.test(s || ''); }
+async function exportTotals() {
+  var rows = ck(await sb.rpc('admin_summary', { p_since: '0001-01-01' }));
+  var lines = [['이름', '아이디', '누적 횟수', '누적 시간', '누적 거리(km)', '최근 달린 날', '미확인'].join(',')];
+  rows.forEach(function (x) { lines.push([x.name, x.username, Number(x.n), clock(Number(x.sec)), Number(x.km), x.last_date || '', Number(x.unverified)].map(csvCell).join(',')); });
+  download('run-totals-' + kstToday() + '.csv', lines.join('\r\n'), 'text/csv');
+  return rows.length;
+}
 async function exportJson() {
   var rows = await allRuns('0001-01-01');
   var users = ck(await sb.from('profiles').select('id,username,name,role,created_at'));
@@ -347,5 +356,5 @@ function call(path, opts) {
   return Promise.reject(fail('알 수 없는 요청: ' + path, 404));
 }
 
-window.Data = { call: call, photoUrl: photoUrl, exportCsv: exportCsv, exportRange: exportRange, exportSearch: exportSearch, exportJson: exportJson };
+window.Data = { call: call, photoUrl: photoUrl, exportCsv: exportCsv, exportRange: exportRange, exportSearch: exportSearch, exportTotals: exportTotals, exportJson: exportJson };
 })();

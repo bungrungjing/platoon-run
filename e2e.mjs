@@ -216,6 +216,12 @@ click(adm, '.seg button', '현황'); await sleep(600);
   ok([...adm.document.querySelectorAll('.mem')].every((e) => e.hidden) && /찾는 소속원이 없어요/.test(txt(adm)), '현황 탭 이름 찾기: 없는 이름');
   setv(adm, box, 'kim'); await sleep(30);
   ok([...adm.document.querySelectorAll('.mem')].some((e) => !e.hidden), '현황 탭 이름 찾기: 아이디로 찾음'); setv(adm, box, ''); }
+// 소대원별 누적
+click(adm, '.seg button', '현황'); await sleep(600);
+ok(/누적 5km/.test(txt(adm)), '현황 목록에 소대원별 누적 거리 표시(이번 달 보기에서도)');
+{ const n0 = cb.store.downloads.length; click(adm, 'button', '소대원별 누적'); await sleep(700);
+  const tc = cb.store.downloads.at(-1).buf.toString('utf8');
+  ok(cb.store.downloads.length === n0 + 1 && tc.includes('누적 거리(km)') && /일병 김철수,kim,1,00:30:00,5,/.test(tc), '소대원별 누적 CSV'); }
 // 3개월 보관
 const kimId = (await be.db.query(`select id from profiles where username='kim'`)).rows[0].id;
 const kst = (ms) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Seoul' }).format(new Date(Date.now() - ms * 864e5));

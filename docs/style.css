@@ -87,3 +87,4 @@ select{appearance:auto}
   .wrap{max-width:1280px}
   .list,.memlist .mbody,.qgrid{grid-template-columns:1fr 1fr 1fr}
 }
+.mhead .s .tot{font-weight:700;color:var(--acc);font-size:15px}

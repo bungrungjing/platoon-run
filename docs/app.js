@@ -299,6 +299,8 @@ function renderAdmin() {
 async function tabStatus(box) {
   var data = await api('/api/admin/summary?period=' + S.period);
   var m = data.members;
+  var allKm = {};
+  (S.period === 'all' ? data : await api('/api/admin/summary?period=all')).members.forEach(function (x) { allKm[x.id] = x.km; });
   var tot = m.reduce(function (a, x) { a.n += x.n; a.sec += x.sec; a.km += x.km; a.unv += x.unverified; return a; }, { n: 0, sec: 0, km: 0, unv: 0 });
   var active = m.filter(function (x) { return x.n > 0; }).length;
   var label = { week: '이번 주', month: '이번 달', all: '전체' }[S.period];
@@ -312,6 +314,7 @@ async function tabStatus(box) {
       h('div', { class: 'sm mute', style: 'margin-top:8px' }, '확인 대기 ' + tot.unv + '건')),
     h('div', { class: 'bar' },
       h('button', { class: 'btn sm ghost', onclick: function () { window.Data.exportCsv(S.period).catch(function (e) { flash(e.message); }); } }, '📋 ' + label + ' 엑셀(CSV) 받기'),
+      h('button', { class: 'btn sm ghost', onclick: function () { window.Data.exportTotals().then(function (n) { flash('소대원 ' + n + '명 누적 CSV를 받았어요'); }).catch(function (e) { flash(e.message); }); } }, '🏅 소대원별 누적 CSV'),
       h('button', { class: 'btn sm ghost', onclick: function () { window.Data.exportJson().catch(function (e) { flash(e.message); }); } }, '💾 전체 백업(JSON)'))];
   var nameIn = h('input', { type: 'text', value: S.mq, placeholder: '🔎 이름·아이디로 찾기', autocapitalize: 'none', 'aria-label': '소속원 찾기' });
   var none = h('div', { class: 'empty', hidden: true }, '찾는 소속원이 없어요.');
@@ -329,7 +332,7 @@ async function tabStatus(box) {
     memList.append(item);
     item.append(h('button', { class: 'mhead', onclick: function () { S.open = isOpen ? null : x.id; tabStatus(box); } },
       h('span', { class: 'n' }, (isOpen ? '▾ ' : '▸ ') + x.name),
-      h('span', { class: 's' }, x.n + '회 · ' + fmtTot(x.sec) + ' · ' + fmtKm(x.km), x.last ? h('div', null, '최근 ' + fmtDate(x.last)) : null, x.unverified ? h('div', { class: 'flag' }, '미확인 ' + x.unverified + '건') : null)));
+      h('span', { class: 's' }, x.n + '회 · ' + fmtTot(x.sec) + ' · ' + fmtKm(x.km), S.period === 'all' ? null : h('div', { class: 'tot' }, '누적 ' + fmtKm(allKm[x.id] || 0)), x.last ? h('div', null, '최근 ' + fmtDate(x.last)) : null, x.unverified ? h('div', { class: 'flag' }, '미확인 ' + x.unverified + '건') : null)));
     if (isOpen) {
       var wrap = h('div', { class: 'mbody' }, h('div', { class: 'empty' }, '불러오는 중…'));
       item.append(wrap);
