@@ -103,7 +103,7 @@ const adm = w;
 ok(/관리자/.test(txt(adm)) && /상병 이영희/.test(txt(adm)) && /일병 김철수/.test(txt(adm)), '관리자 현황 화면');
 ok(txt(adm).indexOf('상병 이영희') < txt(adm).indexOf('일병 김철수'), '거리 순 정렬(12km > 8.4km)');
 ok(/확인 대기 2건/.test(txt(adm)) && /2 \/ 2명/.test(txt(adm)), '합계·참여 인원·미확인 건수: ' + txt(adm).slice(30, 200));
-ok(!/소대장 대위/.test(txt(adm).replace(/소대장 대위 · 관리자/, '')), '관리자 본인은 현황 목록에서 제외');
+ok(!/소대장 대위/.test(txt(adm).replace(/소대장 대위 \(아이디 cmd\) · 관리자/, '')), '관리자 본인은 현황 목록에서 제외');
 click(adm, 'button.mhead'); await sleep(500);
 ok(/06:00 ~ 06:40/.test(txt(adm)) && adm.document.querySelector('.run img.thumb'), '소속원 펼치면 기록+사진');
 click(adm, '.seg button', '검수'); await sleep(500);
