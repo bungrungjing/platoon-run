@@ -109,7 +109,7 @@ create extension if not exists pgcrypto with schema extensions;`);
       }
       return api;
     }
-    const scalar = new Set(['join_open', 'ping']);
+    const scalar = new Set(['join_open', 'ping', 'run_submit']);
     return {
       auth,
       from: builder,
@@ -119,7 +119,7 @@ create extension if not exists pgcrypto with schema extensions;`);
         try {
           const r = await withRole(uid(), () => db.query(sql, keys.map((k) => args[k])));
           if (scalar.has(name)) return { data: Object.values(r.rows[0])[0], error: null };
-          return { data: name.startsWith('admin_summary') || name === 'admin_archive_stats' || name === 'admin_photo_candidates' ? r.rows : null, error: null };
+          return { data: ['admin_summary', 'admin_archive_stats', 'admin_photo_candidates', 'admin_active', 'run_state', 'run_start', 'run_stop'].includes(name) ? r.rows : null, error: null };
         } catch (e) { return { data: null, error: perr(e), status: 400 }; }
       },
       storage: {

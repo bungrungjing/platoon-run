@@ -208,13 +208,27 @@ route('GET', /^\/api\/runs$/, async function () {
   var rows = ck(await sb.from('runs').select('*').order('date', { ascending: false }).order('start_time', { ascending: false }).limit(500));
   return { runs: rows.map(mapRun) };
 });
+function mapSession(rows) {
+  var r = Array.isArray(rows) ? rows[0] : rows;
+  if (!r) return { session: null, serverNow: null };
+  return { session: r.started ? { started: r.started, ended: r.ended || null } : null, serverNow: r.server_now };
+}
+route('GET', /^\/api\/session$/, async function () { return mapSession(ck(await sb.rpc('run_state'))); });
+route('POST', /^\/api\/session\/start$/, async function () { return mapSession(ck(await sb.rpc('run_start'))); });
+route('POST', /^\/api\/session\/stop$/, async function () { return mapSession(ck(await sb.rpc('run_stop'))); });
+route('POST', /^\/api\/session\/cancel$/, async function () { ck(await sb.rpc('run_cancel')); return { ok: true }; });
+route('GET', /^\/api\/admin\/active$/, async function () {
+  var rows = ck(await sb.rpc('admin_active'));
+  return { active: rows.map(function (r) { return { id: r.id, name: r.name, username: r.username, started: r.started }; }), serverNow: rows.length ? rows[0].server_now : null };
+});
+route('POST', /^\/api\/admin\/active\/([0-9a-f-]{36})\/cancel$/, async function (m) { ck(await sb.rpc('admin_cancel_session', { p_id: m[1] })); return { ok: true }; });
+
 route('POST', /^\/api\/runs$/, async function (m, q, b) {
   var uid = (await sb.auth.getSession()).data.session;
   if (!uid) throw fail('로그인이 필요해요.', 401);
   uid = uid.user.id;
   var km = Math.round(Number(b.km) * 100) / 100;
   if (!/^\d{4}-\d{2}-\d{2}$/.test(b.date || '')) throw fail('날짜를 확인하세요.');
-  if (!/^\d{2}:\d{2}$/.test(b.start || '') || !/^\d{2}:\d{2}$/.test(b.end || '')) throw fail('시작/종료 시각을 확인하세요.');
   if (!(km >= 0.1 && km <= 200)) throw fail('거리는 0.1~200km 사이로 입력하세요.');
   var shots = Array.isArray(b.photos) ? b.photos : [];
   if (shots.length < 1) throw fail('증빙 사진이 필요해요.');
@@ -228,9 +242,12 @@ route('POST', /^\/api\/runs$/, async function (m, q, b) {
     if (up.error) { await removePhotos(paths); throw fail('사진을 올리지 못했어요: ' + up.error.message, up.error.statusCode || 400); }
     paths.push(path);
   }
-  var ins = await sb.from('runs').insert({ date: b.date, start_time: b.start, end_time: b.end, km: km, photos: paths }).select().single();
-  if (ins.error) { await removePhotos(paths); throw mapErr(ins.error, ins.status); }
-  return { run: mapRun(ins.data) };
+  // 시작·종료 시각은 서버의 START/STOP 기록에서만 가져와요 (여기서 보내지 않음)
+  var rs = await sb.rpc('run_submit', { p_km: km, p_photos: paths, p_date: b.date });
+  if (rs.error) { await removePhotos(paths); throw mapErr(rs.error, rs.status); }
+  var got = await sb.from('runs').select('*').eq('id', rs.data).single();
+  if (got.error) throw mapErr(got.error, got.status);
+  return { run: mapRun(got.data) };
 });
 route('DELETE', /^\/api\/runs\/(\d+)$/, async function (m) {
   var r = ck(await sb.from('runs').delete().eq('id', m[1]).select('photos'));

@@ -92,3 +92,10 @@ select{appearance:auto}
 a{color:var(--acc)}
 .chk{width:22px;height:22px;flex:none;accent-color:var(--acc)}
 .pbar{align-items:center;position:sticky;top:0;background:var(--bg);padding:6px 0;z-index:5}
+
+/* START/STOP 시계 */
+.btn.big{font-size:22px;padding:18px 12px;letter-spacing:1px}
+.clock{font-size:44px;font-weight:700;text-align:center;font-variant-numeric:tabular-nums;margin:4px 0}
+.on{color:#c0392b;font-weight:700;text-align:center}
+.oncard .onrow{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px}
+.oncard .clk{font-variant-numeric:tabular-nums;font-weight:700;color:#c0392b}

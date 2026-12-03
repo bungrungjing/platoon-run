@@ -74,18 +74,62 @@ await throws(as(null, () => q('select admin_summary(current_date)')), /permissio
 
 console.log('소속원 권한');
 const today = (await q(`select (now() at time zone 'Asia/Seoul')::date::text d`))[0].d;
-const ins = (uid, o = {}) => q(`insert into runs (user_id,date,start_time,end_time,km,photos,verified) values ($1,$2,$3,$4,$5,$6,$7) returning *`,
-  [uid, o.date || today, o.s || '06:00', o.e || '06:30', o.km ?? 5.2, o.p || [`${uid}/a${Math.random()}.jpg`], o.v ?? false]);
-const r1 = (await as(kim, () => ins(kim)))[0];
-assert.equal(r1.sec, 1800); assert.equal(r1.km, '5.20'); ok('본인 기록 추가 + 시간 자동 계산(30분)');
-assert.equal((await as(kim, () => ins(kim, { s: '23:50', e: '00:20', p: [`${kim}/n.jpg`] })))[0].sec, 1800); ok('자정 넘김 계산');
-await throws(as(kim, () => ins(lee)), /row-level security/); ok('남의 이름으로 기록 불가');
-await throws(as(kim, () => ins(kim, { v: true, s: '07:00' })), /row-level security/); ok('확인됨으로 직접 저장 불가');
-await throws(as(kim, () => ins(kim, { p: [`${lee}/x.jpg`], s: '08:00' })), /row-level security/); ok('남의 사진 경로 불가');
-await throws(as(kim, () => ins(kim, { km: 500, s: '09:00' })), /check/i); ok('거리 범위 제한');
-await throws(as(kim, () => ins(kim, { date: '2099-01-01', s: '10:00' })), /날짜/); ok('미래 날짜 거부');
-await throws(as(kim, () => ins(kim, { date: '2000-01-01', s: '10:00' })), /날짜/); ok('1년 넘은 날짜 거부');
-await throws(as(kim, () => ins(kim)), /unique|duplicate|row-level/i); ok('같은 기록 중복 거부'); // 사진 경로가 랜덤이라 시간 중복으로 걸림
+const ins = async (uid, o = {}) => { await db.exec('reset role;'); return q(`insert into runs (user_id,date,start_time,end_time,km,photos,verified) values ($1,$2,$3,$4,$5,$6,$7) returning *`,
+  [uid, o.date || today, o.s || '06:00', o.e || '06:30', o.km ?? 5.2, o.p || [`${uid}/a${Math.random()}.jpg`], o.v ?? false]); };   // 시험 준비용(관리자 권한)
+// START → STOP 한 뒤 시각을 원하는 값으로 되돌려 놓는 도우미 (서버 시계를 흉내)
+async function clockRun(uid, s, e, d = today) {
+  await as(uid, () => q('select * from run_start()')); await as(uid, () => q('select * from run_stop()'));
+  await db.exec(`reset role; update run_sessions set started_at = ((date '${d}' + time '${s}') at time zone 'Asia/Seoul'), ended_at = ((date '${d}' + time '${e}') at time zone 'Asia/Seoul') where user_id='${uid}'`);
+}
+const submit = (uid, km, photos, date) => as(uid, () => q('select run_submit($1,$2,$3) as id', [km, photos, date]));
+const r1 = (await ins(kim))[0];
+assert.equal(r1.sec, 1800); assert.equal(r1.km, '5.20'); ok('기록 저장 시 시간 자동 계산(30분)');
+assert.equal((await ins(kim, { s: '23:50', e: '00:20', p: [`${kim}/n.jpg`] }))[0].sec, 1800); ok('자정 넘김 계산');
+await throws(as(kim, () => db.query(`insert into runs (user_id,date,start_time,end_time,km,photos) values ($1,$2,'06:00','06:30',5,$3)`, [kim, today, [`${kim}/h.jpg`]])), /permission denied|row-level/); ok('소속원은 기록을 직접 만들 수 없음(시각 조작 불가)');
+await throws(as(lee, () => db.query(`insert into run_sessions (user_id, started_at) values ($1, now() - interval '3 hours')`, [lee])), /permission denied|row-level/); ok('시계 테이블도 직접 조작 불가');
+
+console.log('START / STOP 시계');
+await throws(as(kim, () => q('select * from run_stop()')), /진행 중인 기록이 없어요/); ok('START 없이 STOP 불가');
+await throws(submit(kim, 5, [`${kim}/s.jpg`], today), /STOP/); ok('START·STOP 없이 저장 불가');
+const s0 = (await as(kim, () => q('select * from run_start()')))[0];
+assert.ok(s0.started && s0.ended === null && s0.server_now); ok('START → 시작 시각은 서버 시계');
+const s0b = (await as(kim, () => q('select * from run_start()')))[0];
+assert.equal(String(s0b.started), String(s0.started)); ok('START 를 또 눌러도 시작 시각 그대로(되돌리기·덮어쓰기 불가)');
+assert.equal((await as(kim, () => q('select * from run_state()')))[0].ended, null); ok('앱을 닫았다 열어도 상태 유지(run_state)');
+await throws(submit(kim, 5, [`${kim}/s.jpg`], today), /STOP/); ok('STOP 전에는 저장 불가');
+await throws(as(kim, () => q('select * from admin_active()')), /forbidden/); ok('소속원은 ON 명단 불가');
+const on1 = await as(cmd, () => q('select * from admin_active()'));
+assert.equal(on1.length, 1); assert.equal(on1[0].name, '김일병'); ok('관리자 ON 명단에 뜸');
+await throws(as(lee, () => q(`select admin_cancel_session('${kim}')`)), /forbidden/); ok('소속원은 남의 시계 못 지움');
+await as(kim, () => q('select run_cancel()'));
+assert.equal((await as(cmd, () => q('select * from admin_active()'))).length, 0); ok('취소하면 ON 에서 사라짐');
+await as(kim, () => q('select * from run_start()'));
+await as(cmd, () => q(`select admin_cancel_session('${kim}')`));
+assert.equal((await q('select count(*)::int c from run_sessions'))[0].c, 0); ok('관리자가 START 만 하고 잊은 시계를 지울 수 있음');
+await clockRun(kim, '07:00', '07:40');
+await throws(as(kim, () => q('select * from run_start()')), /저장하지 않은 기록/); ok('저장 안 한 기록이 있으면 새 START 불가');
+await throws(submit(kim, 500, [`${kim}/s.jpg`], today), /check/i); ok('거리 범위 제한');
+await throws(submit(kim, 5, [`${lee}/x.jpg`], today), /증빙 사진/); ok('남의 사진 경로 불가');
+await throws(submit(kim, 5, [], today), /증빙 사진/); ok('사진 0장 거부');
+await throws(submit(kim, 5, [`${kim}/1.jpg`, `${kim}/2.jpg`, `${kim}/3.jpg`, `${kim}/4.jpg`], today), /증빙 사진/); ok('사진 4장 거부');
+await throws(submit(kim, 5, [`${kim}/ok.jpg`, `${lee}/no.jpg`], today), /증빙 사진/); ok('3장 중 1장이라도 남의 폴더면 거부');
+await throws(submit(kim, 5, [`${kim}/s.jpg`], '2099-01-01'), /날짜/); ok('미래 날짜 거부');
+await throws(submit(kim, 5, [`${kim}/s.jpg`], '2000-01-01'), /날짜/); ok('1년 넘은 날짜 거부');
+const sid = (await submit(kim, 4.5, [`${kim}/s.jpg`], today))[0].id;
+const sr = (await q('select * from runs where id=$1', [sid]))[0];
+assert.equal(sr.start_time, '07:00'); assert.equal(sr.end_time, '07:40'); assert.equal(sr.sec, 2400); assert.equal(sr.verified, false); ok('저장: 시각은 서버 시계 값(한국시간), 40분, 미확인');
+assert.equal((await q('select count(*)::int c from run_sessions'))[0].c, 0); ok('저장하면 시계 비워짐(재사용 불가)');
+await throws(submit(kim, 4.5, [`${kim}/s2.jpg`], today), /STOP/); ok('같은 STOP 으로 두 번 저장 불가');
+await clockRun(kim, '07:00', '07:40');
+await throws(submit(kim, 4.5, [`${kim}/s3.jpg`], today), /unique|duplicate/i); ok('같은 날짜·시각 기록 중복 거부');
+await as(kim, () => q('select run_cancel()'));
+await clockRun(kim, '09:00', '09:00');
+await throws(submit(kim, 4.5, [`${kim}/s4.jpg`], today), /1분도 안/); ok('1분 미만은 거부');
+await as(kim, () => q('select run_cancel()'));
+await clockRun(kim, '10:00', '10:30', '2026-01-05');
+const olddate = (await submit(kim, 3, [`${kim}/s5.jpg`], today))[0].id;
+assert.equal((await q('select date::text d from runs where id=$1', [olddate]))[0].d, today); ok('날짜는 바꿔서 저장 가능(시각은 그대로)');
+await db.exec(`delete from runs where id in (${sid}, ${olddate})`);
 await as(lee, () => ins(lee, { km: 12 }));
 assert.equal((await as(kim, () => q('select * from runs'))).length, 2); ok('내 기록만 보임');
 assert.equal((await as(kim, () => q('select * from profiles'))).length, 1); ok('내 프로필만 보임');
@@ -135,10 +179,6 @@ console.log('사진 3장 · 분기 보관');
 const ph = (uid, n, s) => Array.from({ length: n }, (_, i) => `${uid}/m${s}${i}.jpg`);
 const three = (await as(kim, () => ins(kim, { s: '11:00', e: '11:30', p: ph(kim, 3, 'a') })))[0];
 assert.equal(three.photos.length, 3); ok('사진 3장까지 저장');
-await throws(as(kim, () => ins(kim, { s: '12:00', e: '12:30', p: ph(kim, 4, 'b') })), /row-level security|check/i); ok('사진 4장은 거부');
-await throws(as(kim, () => ins(kim, { s: '13:00', e: '13:30', p: [] })), /row-level security/); ok('사진 0장은 거부');
-await throws(as(kim, () => ins(kim, { s: '14:00', e: '14:30', p: [`${kim}/ok.jpg`, `${lee}/no.jpg`] })), /row-level security/); ok('3장 중 1장이라도 남의 폴더면 거부');
-await throws(as(kim, () => ins(kim, { s: '15:00', e: '15:30', p: [`${kim}/ok.jpg`, null] })), /row-level security|null/i); ok('빈(null) 사진 항목 거부');
 // 확인된 기록의 사진(3장 중 어느 것이든)은 본인이 못 지움
 await put(kim, `${kim}/ma0.jpg`);
 await as(cmd, () => db.query(`update runs set verified=true where id=$1`, [three.id]));

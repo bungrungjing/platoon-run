@@ -75,9 +75,10 @@ function openPhotos(srcs, idx) {
 }
 function setStatus(el, msg, kind) { el.textContent = msg || ''; el.className = 'status' + (kind ? ' ' + kind : ''); }
 function confirmBtn(label, onYes, cls) {
-  var b = h('button', { class: 'btn sm ' + (cls || 'ghost') }, label), armed = false, t;
+  var big = /\bbig\b/.test(cls || ''), base = big ? 'btn ' : 'btn sm ';
+  var b = h('button', { class: base + (cls || 'ghost') }, label), armed = false, t;
   b.addEventListener('click', function () {
-    if (!armed) { armed = true; b.textContent = '정말? 한 번 더'; b.className = 'btn sm danger'; t = setTimeout(function () { armed = false; b.textContent = label; b.className = 'btn sm ' + (cls || 'ghost'); }, 3000); return; }
+    if (!armed) { armed = true; b.textContent = '정말? 한 번 더'; b.className = base + 'danger' + (big ? ' big' : ''); t = setTimeout(function () { armed = false; b.textContent = label; b.className = base + (cls || 'ghost'); }, 3000); return; }
     clearTimeout(t); onYes();
   });
   return b;
@@ -220,18 +221,23 @@ function renderAuth(mode, notice) {
 }
 
 /* ---------- member ---------- */
+function hm(iso) { return new Intl.DateTimeFormat('ko-KR', { timeZone: 'Asia/Seoul', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(iso)); }
+function kstDate(iso) { return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(iso)); }
+function clock(sec) { sec = Math.max(0, Math.floor(sec)); return pad(Math.floor(sec / 3600)) + ':' + pad(Math.floor(sec % 3600 / 60)) + ':' + pad(sec % 60); }
+// 서버 시각과 폰 시계의 차이(off)를 보정해서 경과 시간을 계산 → 폰 시계를 바꿔도 소용없음
+function ticker(el, startIso, off) {
+  function go() { if (!document.body.contains(el)) { clearInterval(t); return; } el.textContent = clock((Date.now() + off - new Date(startIso).getTime()) / 1000); }
+  var t = setInterval(go, 1000); go();
+}
 function renderMember() {
   var date = h('input', { type: 'date', value: today(), max: today() });
-  var start = h('input', { type: 'time' }), end = h('input', { type: 'time' });
   var km = h('input', { type: 'number', step: '0.01', min: '0.1', max: '200', inputmode: 'decimal', placeholder: '예: 5.2' });
   var pick = h('input', { type: 'file', accept: 'image/*', multiple: true });
   var files = [], urls = [], pv = h('div', { class: 'pv' }), pcount = h('div', { class: 'mute sm' });
-  var dur = h('div', { class: 'dur' });
   var st = h('div', { class: 'status', role: 'status' });
   var save = h('button', { class: 'btn block', type: 'button' }, '저장');
-  var summary = h('div'), list = h('div');
-  function upd() { var m = durOf(start.value, end.value); dur.textContent = m ? '운동 시간: ' + fmtTot(m * 60) : ''; }
-  start.addEventListener('input', upd); end.addEventListener('input', upd);
+  var summary = h('div'), list = h('div'), clockBox = h('div');
+  var sess = null, off = 0;
   function drawPrev() {
     urls.forEach(function (u) { URL.revokeObjectURL(u); });
     urls = files.map(function (f) { return URL.createObjectURL(f); });
@@ -249,11 +255,46 @@ function renderMember() {
     drawPrev();
   });
   drawPrev();
+  function setSess(j) {
+    sess = j.session; if (j.serverNow) off = new Date(j.serverNow).getTime() - Date.now();
+    if (sess && sess.ended) date.value = kstDate(sess.started);
+    drawClock();
+  }
+  async function act(path, msg) {
+    if (S.busy) return; S.busy = true;
+    try { setSess(await api(path, { method: 'POST' })); if (msg) flash(msg); } catch (e) { flash(e.message); }
+    finally { S.busy = false; }
+  }
+  var formBox = h('div', null,
+    h('label', null, '날짜 (바꿀 수 있어요)', date),
+    h('label', null, '거리 (km) — 런닝앱 결과 화면 그대로', km),
+    h('label', null, '증빙 사진 (필수, 최대 3장) — 런닝앱 결과 화면 캡처', pick), pv, pcount, save, st);
+  function drawClock() {
+    if (!sess) {
+      put(clockBox, h('div', { class: 'mute sm', style: 'margin-bottom:10px' }, '뛰기 시작할 때 START, 끝나면 STOP 을 누르세요. 시간은 서버가 기록해서 직접 고칠 수 없어요. 앱을 닫아도 계속 흘러가요.'),
+        h('button', { class: 'btn block big', type: 'button', onclick: function () { act('/api/session/start', '시작했어요! 💪'); } }, '▶ START'));
+    } else if (!sess.ended) {
+      var t = h('div', { class: 'clock' });
+      put(clockBox, h('div', { class: 'on' }, '● ON — 뛰는 중'), t,
+        h('div', { class: 'mute sm center', style: 'margin-bottom:10px' }, hm(sess.started) + ' 시작'),
+        h('div', { class: 'bar' },
+          confirmBtn('■ STOP (끝내기)', function () { act('/api/session/stop'); }, 'big'),
+          confirmBtn('취소 (기록 안 함)', function () { act('/api/session/cancel', '취소했어요'); })));
+      ticker(t, sess.started, off);
+    } else {
+      var secs = Math.round((new Date(sess.ended) - new Date(sess.started)) / 1000);
+      put(clockBox, h('div', { class: 'card', style: 'margin-bottom:10px' },
+        h('div', { class: 'k' }, '운동 시간 (서버 기록)'), h('div', { class: 'v' }, fmtHMS(secs)),
+        h('div', { class: 'mute sm' }, hm(sess.started) + ' ~ ' + hm(sess.ended))),
+        h('div', { class: 'mute sm', style: 'margin-bottom:8px' }, '아래에 런닝앱 거리와 캡처를 넣고 저장하면 끝이에요.'),
+        h('div', { class: 'bar' }, confirmBtn('이 기록 버리기', function () { act('/api/session/cancel', '버렸어요'); })));
+    }
+    formBox.hidden = !(sess && sess.ended);
+  }
   save.addEventListener('click', async function () {
     if (S.busy) return;
-    var m = durOf(start.value, end.value);
-    if (!date.value || !start.value || !end.value) return setStatus(st, '날짜와 시작/종료 시각을 입력하세요.', 'err');
-    if (!m) return setStatus(st, '시작과 종료 시각이 같아요.', 'err');
+    if (!sess || !sess.ended) return setStatus(st, '먼저 START 와 STOP 을 눌러 시간을 기록하세요.', 'err');
+    if (!date.value) return setStatus(st, '날짜를 확인하세요.', 'err');
     var k = parseFloat(String(km.value).replace(',', '.'));
     if (!(k >= 0.1)) return setStatus(st, '런닝앱에 나온 거리를 km로 입력하세요. (예: 5.2)', 'err');
     if (!files.length) return setStatus(st, '런닝앱 결과 화면 캡처를 첨부하세요. (최대 3장)', 'err');
@@ -261,9 +302,9 @@ function renderMember() {
     try {
       var shots = [];
       for (var i = 0; i < files.length; i++) shots.push(await photoData(files[i]));
-      await api('/api/runs', { method: 'POST', body: { date: date.value, start: start.value, end: end.value, km: k, photos: shots } });
-      start.value = ''; end.value = ''; km.value = ''; files = []; drawPrev(); upd();
-      setStatus(st, '저장했어요 ✔', 'ok'); await load();
+      await api('/api/runs', { method: 'POST', body: { date: date.value, km: k, photos: shots } });
+      km.value = ''; files = []; drawPrev(); sess = null; drawClock();
+      setStatus(st, ''); flash('저장했어요 ✔'); await load();
     } catch (e) { setStatus(st, e.message, 'err'); }
     finally { S.busy = false; save.disabled = false; }
   });
@@ -273,20 +314,14 @@ function renderMember() {
     put(summary, h('div', { class: 'card' }, h('div', { class: 'sum' },
       h('div', null, h('div', { class: 'k' }, '이번 달'), h('div', { class: 'v' }, sumLine(S.runs.filter(function (r) { return r.date >= ms; })))),
       h('div', null, h('div', { class: 'k' }, '전체'), h('div', { class: 'v' }, sumLine(S.runs))))));
-    put(list, S.runs.length ? S.runs.map(function (r) { return runCard(r, { onChange: load }); }) : h('div', { class: 'empty' }, '아직 기록이 없어요. 위에서 첫 기록을 추가해 보세요.'));
+    put(list, S.runs.length ? S.runs.map(function (r) { return runCard(r, { onChange: load }); }) : h('div', { class: 'empty' }, '아직 기록이 없어요. 위에서 START 를 눌러 시작해 보세요.'));
   }
   put(root, topBar(), h('div', { class: 'mgrid' },
-    h('div', { class: 'card formcard' },
-      h('h2', null, '런닝 기록 추가'),
-      h('div', { class: 'mute sm', style: 'margin-bottom:10px' }, '나이키 런닝앱 등 기록 앱의 결과 화면을 보고 그대로 입력하고, 그 화면을 캡처해 첨부하세요.'),
-      h('label', null, '날짜', date),
-      h('div', { class: 'row2' }, h('label', null, '시작 시각', start), h('label', null, '종료 시각', end)),
-      dur,
-      h('label', null, '거리 (km)', km),
-      h('label', null, '증빙 사진 (필수, 최대 3장) — 런닝앱 결과 화면 캡처', pick), pv, pcount,
-      save, st),
+    h('div', { class: 'card formcard' }, h('h2', null, '런닝 기록'), clockBox, formBox),
     h('div', { class: 'mright' }, summary, list)),
     h('div', { class: 'center sm', style: 'margin-top:14px' }, h('a', { href: 'guide.html', target: '_blank', rel: 'noopener' }, '📖 사용 안내')));
+  drawClock();
+  api('/api/session').then(setSess).catch(function () {});
   load();
 }
 
@@ -318,7 +353,24 @@ async function tabStatus(box) {
   var seg = h('div', { class: 'seg' }, [['week', '이번 주'], ['month', '이번 달'], ['all', '전체']].map(function (p) {
     return h('button', { class: S.period === p[0] ? 'on' : '', onclick: function () { S.period = p[0]; S.open = null; tabStatus(box); } }, p[1]);
   }));
-  var out = [seg,
+  var onBox = h('div', { class: 'card oncard' });
+  function paintOn(act) {
+    var aoff = act.serverNow ? new Date(act.serverNow).getTime() - Date.now() : 0;
+    put(onBox, h('div', { class: 'k' }, '🟢 지금 뛰는 중 (' + act.active.length + '명)'),
+      act.active.length ? act.active.map(function (x) {
+        var t = h('span', { class: 'clk' });
+        var row = h('div', { class: 'onrow' }, h('b', null, x.name), ' ', t, ' ', h('span', { class: 'mute sm' }, hm(x.started) + ' 시작'),
+          confirmBtn('해제', function () { api('/api/admin/active/' + x.id + '/cancel', { method: 'POST' }).then(function () { return api('/api/admin/active'); }).then(paintOn).catch(function (e) { flash(e.message); }); }));
+        setTimeout(function () { ticker(t, x.started, aoff); }, 0); return row;
+      }) : h('div', { class: 'mute sm' }, '지금 뛰는 사람이 없어요.'));
+  }
+  paintOn(await api('/api/admin/active'));
+  if (S.onPoll) clearInterval(S.onPoll);
+  S.onPoll = setInterval(function () {      // 20초마다 ON 명단만 새로 불러옴
+    if (!document.body.contains(onBox)) { clearInterval(S.onPoll); S.onPoll = null; return; }
+    api('/api/admin/active').then(paintOn).catch(function () {});
+  }, 20000);
+  var out = [onBox, seg,
     h('div', { class: 'card' }, h('div', { class: 'sum' },
       h('div', null, h('div', { class: 'k' }, label + ' 참여'), h('div', { class: 'v' }, active + ' / ' + m.length + '명 (정원 ' + data.maxMembers + ')')),
       h('div', null, h('div', { class: 'k' }, '합계'), h('div', { class: 'v' }, tot.n + '회 · ' + fmtTot(tot.sec) + ' · ' + fmtKm(tot.km)))),

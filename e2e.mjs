@@ -39,10 +39,16 @@ async function register(w, u, pw, name, code) {
   setv(w, ins[0], u); setv(w, ins[1], pw); setv(w, ins[2], name); setv(w, ins[3], code); submit(w); await sleep(700);
 }
 async function login(w, u, pw) { const ins = [...w.document.querySelectorAll('form input')]; setv(w, ins[0], u); setv(w, ins[1], pw); submit(w); await sleep(700); }
-async function addRun(w, s, e, km, n = 1) {
-  const f = [...w.document.querySelectorAll('input')];
-  const [start, end] = f.filter((x) => x.type === 'time'), kmI = f.find((x) => x.type === 'number'), file = f.find((x) => x.type === 'file');
-  setv(w, start, s); setv(w, end, e); setv(w, kmI, String(km));
+// START → STOP 을 실제 화면에서 누른 뒤, 서버 시계 값을 원하는 시각으로 맞춰 둠(시험용으로 DB 직접 수정)
+async function startStop(w, u, s, e, d = today) {
+  click(w, 'button', 'START'); await sleep(300);
+  click(w, 'button', 'STOP'); click(w, 'button', '정말? 한 번 더'); await sleep(400);
+  await be.db.query(`update run_sessions set started_at = (($2::date + $3::time) at time zone 'Asia/Seoul'), ended_at = (($2::date + $4::time) at time zone 'Asia/Seoul') where user_id = (select id from profiles where username = $1)`, [u, d, s, e]);
+}
+async function addRun(w, u, s, e, km, n = 1) {
+  await startStop(w, u, s, e);
+  const kmI = [...w.document.querySelectorAll('input')].find((x) => x.type === 'number');
+  setv(w, kmI, String(km));
   await pickFiles(w, n);
   click(w, 'button', '저장'); await sleep(900 + 300 * n);
 }
@@ -59,41 +65,43 @@ const kb = browser(), lb = browser(), cb = browser();
 let w = await cb.open();
 ok(/로그인/.test(txt(w)), '로그인 화면 표시');
 await register(w, 'cmd', 'cmdpass1', '소대장 대위', code);
-ok(/기록 추가/.test(txt(w)), '소대장 가입(처음엔 일반 소속원)');
+ok(/START/.test(txt(w)), '소대장 가입(처음엔 일반 소속원)');
 await be.db.exec(`update profiles set role='admin' where username='cmd'`);
 
 // ===== 소속원 가입 =====
 w = await kb.open();
 await register(w, 'kim', 'secret1', '일병 김철수', 'WRONG');
-ok(/가입 코드가 맞는지/.test(txt(w)) && !/기록 추가/.test(txt(w)), '틀린 가입 코드 → 안내 문구');
+ok(/가입 코드가 맞는지/.test(txt(w)) && !/START/.test(txt(w)), '틀린 가입 코드 → 안내 문구');
 click(w, '.seg button', '가입'); await sleep(30);
 let ins = [...w.document.querySelectorAll('form input')];
 setv(w, ins[0], 'KIM'); setv(w, ins[1], '12'); setv(w, ins[2], '김'); setv(w, ins[3], code); submit(w); await sleep(300);
 ok(/6자 이상/.test(txt(w)), '짧은 비밀번호 거부');
 ins = [...w.document.querySelectorAll('form input')];
 setv(w, ins[1], 'secret1'); setv(w, ins[2], '일병 김철수'); setv(w, ins[3], code.toLowerCase()); submit(w); await sleep(700);
-ok(/기록 추가/.test(txt(w)) && /일병 김철수/.test(txt(w)), '가입 코드(소문자) + 대문자 아이디 → 가입 성공');
+ok(/START/.test(txt(w)) && /일병 김철수/.test(txt(w)), '가입 코드(소문자) + 대문자 아이디 → 가입 성공');
 
 // 기록 추가 흐름
-click(w, 'button', '저장'); await sleep(50);
-ok(/날짜와 시작/.test(txt(w)), '빈 입력 검사');
-await addRun(w, '18:00', '19:05', '8.4');
+ok(/START/.test(txt(w)) && w.document.querySelector('input[type=number]').closest('div[hidden]'), '처음엔 START 버튼만 보이고 거리·사진 입력은 숨김(시간 직접 입력칸 없음)');
+ok(![...w.document.querySelectorAll('input')].some((x) => x.type === 'time'), '시각 입력칸이 아예 없음');
+await addRun(w, 'kim', '18:00', '19:05', '8.4');
 ok(/저장했어요/.test(txt(w)) && /8.4km/.test(txt(w)) && /1시간 5분 0초/.test(txt(w)), '저장 후 목록·합계 표시');
 await sleep(200);
 const th = w.document.querySelector('.run img.thumb');
 ok(th && /files\.test\/.+\/.+\.jpg/.test(th.getAttribute('src') || ''), '증빙 썸네일(서명된 주소) 표시');
-await addRun(w, '18:00', '19:05', '8.4');
+await addRun(w, 'kim', '18:00', '19:05', '8.4');
 ok(/이미 있어요/.test(txt(w)), '같은 기록 중복 저장 거부');
 ok(be.files.size === 1, '중복 시 사진이 남지 않음(정리됨): ' + be.files.size);
+click(w, 'button', '이 기록 버리기'); click(w, 'button', '정말? 한 번 더'); await sleep(500);
+ok(/START/.test(txt(w)) && (await be.db.query('select count(*)::int c from run_sessions')).rows[0].c === 0, '저장 못 한 STOP 기록은 버릴 수 있음');
 
 // 새로고침해도 로그인 유지
 w = await kb.open();
-ok(/기록 추가/.test(txt(w)) && /8.4km/.test(txt(w)), '새로고침해도 로그인 유지');
+ok(/START/.test(txt(w)) && /8.4km/.test(txt(w)), '새로고침해도 로그인 유지');
 
 // ===== 두 번째 소속원 =====
 const w2 = await lb.open();
 await register(w2, 'lee', 'secret2', '상병 이영희', code);
-await addRun(w2, '06:00', '06:40', '12');
+await addRun(w2, 'lee', '06:00', '06:40', '12');
 ok(/12km/.test(txt(w2)), '두 번째 소속원 기록');
 
 // ===== 관리자 =====
@@ -150,14 +158,14 @@ const kmw = await kb.open();
 const tmp = [...adm.document.querySelectorAll('.box input')][0]; setv(adm, tmp, 'tmp12345'); click(adm, '.box button', '초기화'); await sleep(600);
 const kb2 = browser(); const k2 = await kb2.open();
 await login(k2, 'kim', 'secret1'); ok(/맞지 않아요/.test(txt(k2)), '초기화 후 옛 비밀번호 로그인 불가');
-await login(k2, 'kim', 'tmp12345'); ok(/기록 추가/.test(txt(k2)), '임시 비밀번호로 로그인');
+await login(k2, 'kim', 'tmp12345'); ok(/START/.test(txt(k2)), '임시 비밀번호로 로그인');
 // 비밀번호 변경(본인)
 click(k2, 'button', '비밀번호'); await sleep(50);
 const pi = [...k2.document.querySelectorAll('.box input')]; setv(k2, pi[0], 'wrong'); setv(k2, pi[1], 'newpass99'); click(k2, '.box button', '변경'); await sleep(600);
 ok(/현재 비밀번호가 맞지/.test(txt(k2)), '현재 비밀번호 틀리면 변경 불가');
 setv(k2, pi[0], 'tmp12345'); click(k2, '.box button', '변경'); await sleep(700);
 click(k2, 'button', '로그아웃'); await sleep(300);
-await login(k2, 'kim', 'newpass99'); ok(/기록 추가/.test(txt(k2)), '비밀번호 변경 후 새 비밀번호 로그인');
+await login(k2, 'kim', 'newpass99'); ok(/START/.test(txt(k2)), '비밀번호 변경 후 새 비밀번호 로그인');
 // 소속원이 본인 기록 삭제(확인 전)
 // (kim 기록은 확인 전) → 두 번 클릭
 click(k2, '.run button', '삭제'); click(k2, '.run button', '정말'); await sleep(700);
@@ -172,13 +180,14 @@ const left = (await be.db.query(`select count(*)::int c from profiles where role
 ok(left === 1 && be.files.size === 0, '소속원 삭제 → 기록·사진까지 삭제 (남은 소속원 ' + left + ', 사진 ' + be.files.size + ')');
 // 삭제된 소속원 세션 → 로그인 화면
 const gone = await lb.open();
-ok(/로그인/.test(txt(gone)) && !/기록 추가/.test(txt(gone)), '삭제된 사람의 폰은 로그인 화면으로');
+ok(/로그인/.test(txt(gone)) && !/START/.test(txt(gone)), '삭제된 사람의 폰은 로그인 화면으로');
 
 
 // ===== 새 기능: 사진 3장 · 검색 · 3개월 보관 =====
 console.log('\n--- 사진 3장 / 검색 / 3개월 보관 ---');
 {
   const before = be.files.size;
+  await startStop(k2, 'kim', '07:00', '07:30');
   await pickFiles(k2, 4);
   ok(/최대 3장/.test(txt(k2)) && k2.document.querySelectorAll('.pvi').length === 3, '사진 4장 고르면 3장만 담김 + 안내');
   k2.document.querySelector('.pvi .x').click(); await sleep(30);
@@ -186,7 +195,7 @@ console.log('\n--- 사진 3장 / 검색 / 3개월 보관 ---');
   await pickFiles(k2, 1);
   ok(k2.document.querySelectorAll('.pvi').length === 3, '추가로 더 골라 3장 채우기');
   const f = [...k2.document.querySelectorAll('input')];
-  setv(k2, f.filter((x) => x.type === 'time')[0], '07:00'); setv(k2, f.filter((x) => x.type === 'time')[1], '07:30'); setv(k2, f.find((x) => x.type === 'number'), '5');
+  setv(k2, f.find((x) => x.type === 'number'), '5');
   click(k2, 'button', '저장'); await sleep(1800);
   ok(/저장했어요/.test(txt(k2)) && k2.document.querySelectorAll('.run img.thumb').length === 3 && be.files.size === before + 3, '사진 3장 저장·썸네일 3개·저장소 3장');
   k2.document.querySelector('.run img.thumb').click(); await sleep(50);
@@ -308,6 +317,7 @@ console.log('\n--- 한꺼번에 확인 ---');
   ok(flagged === 1, '이상 기록 1건에 ⚠ 표시');
   click(bw, 'button', '정상 기록 전체 선택'); await sleep(50);
   ok(cks().filter((c) => c.checked).length === 4 && /4건 선택됨/.test(txt(bw)), '정상 기록 4건만 선택(⚠ 건은 제외)');
+  if (process.env.SNAP) fs.writeFileSync('/tmp/snap-pending.html', bw.document.documentElement.outerHTML);
   const go = [...bw.document.querySelectorAll('button')].find((b) => /선택한 4건 확인/.test(b.textContent));
   go.click(); await sleep(30);
   ok(/한 번 더/.test(go.textContent) && (await be.db.query(`select count(*)::int c from runs where verified`)).rows[0].c < 1000 && (await be.db.query(`select count(*)::int c from runs where not verified`)).rows[0].c === 5, '첫 클릭은 확인만 요청(아직 처리 안 됨)');
@@ -319,5 +329,23 @@ console.log('\n--- 한꺼번에 확인 ---');
   ok(cks().every((c) => !c.checked), '선택 해제');
 }
 if (process.env.SNAP) { fs.writeFileSync('/tmp/snap-archive.html', adm.document.documentElement.outerHTML); fs.writeFileSync('/tmp/snap-member.html', k2.document.documentElement.outerHTML); }
+
+console.log('\n--- START/STOP · ON 표시 ---');
+{
+  await be.db.query('delete from run_sessions');
+  const kw = await kb2.open();
+  click(kw, 'button', 'START'); await sleep(400);
+  ok(/ON/.test(txt(kw)) && /\d\d:\d\d:\d\d/.test(txt(kw)) && /STOP/.test(txt(kw)), 'START 누르면 ON + 흐르는 시계 + STOP 버튼');
+  ok(!/시작 시각/.test(txt(kw)) && ![...kw.document.querySelectorAll('input')].some((x) => x.type === 'time'), '진행 중에도 시각 입력칸 없음');
+  const kw2 = await kb2.open();      // 앱을 닫았다가 다시 열기
+  ok(/ON/.test(txt(kw2)) && /\d\d:\d\d:\d\d/.test(txt(kw2)), '앱을 닫았다 다시 열어도 계속 ON');
+  const aw = await cb.open();
+  ok(/지금 뛰는 중 \(1명\)/.test(txt(aw)) && /일병 김철수/.test(txt(aw)) && aw.document.querySelector('.oncard .clk').textContent.match(/^\d\d:\d\d:\d\d$/), '관리자 현황에 ON 표시(이름+경과 시간)');
+  if (process.env.SNAP) { fs.writeFileSync('/tmp/snap-member-on.html', kw.document.documentElement.outerHTML); fs.writeFileSync('/tmp/snap-admin-on.html', aw.document.documentElement.outerHTML); }
+  click(aw, '.oncard button', '해제'); click(aw, '.oncard button', '정말? 한 번 더'); await sleep(500);
+  ok(/지금 뛰는 중 \(0명\)/.test(txt(aw)), '관리자가 해제하면 ON 에서 사라짐');
+  click(kw, 'button', 'STOP'); click(kw, 'button', '정말? 한 번 더'); await sleep(300);
+  ok([...kw.document.querySelectorAll('.toast')].some((t) => /진행 중인 기록이 없어요/.test(t.textContent)), '이미 해제된 시계를 STOP 해도 안내만 뜨고 앱이 멈추지 않음');
+}
 console.log(failed ? `\n실패 ${failed}건` : '\n전체 통과');
 process.exit(failed ? 1 : 0);

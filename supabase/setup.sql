@@ -130,9 +130,10 @@ language sql stable set search_path = public as $$
      and not exists (select 1 from unnest(p) x where coalesce(x not like auth.uid()::text || '/%', true));
 $$;
 
+-- 기록은 [START]/[STOP] 시계로만 만들어요: 시작·종료 시각은 서버 시계가 정하므로 직접 insert 는 막아 둠
+-- (run_submit 함수가 대신 저장합니다)
 drop policy if exists runs_insert on public.runs;
-create policy runs_insert on public.runs for insert to authenticated
-  with check (user_id = auth.uid() and verified = false and public.photos_ok(photos));
+revoke insert on public.runs from authenticated;
 
 drop policy if exists runs_delete on public.runs;
 create policy runs_delete on public.runs for delete to authenticated
@@ -141,6 +142,21 @@ create policy runs_delete on public.runs for delete to authenticated
 drop policy if exists runs_update on public.runs;
 create policy runs_update on public.runs for update to authenticated
   using (public.is_admin()) with check (public.is_admin());
+
+-- ---------- START/STOP 시계 ----------
+-- 한 사람당 한 줄. ended_at 이 비어 있으면 '뛰는 중(ON)', 채워져 있으면 STOP 후 저장 대기.
+create table if not exists public.run_sessions (
+  user_id    uuid primary key references public.profiles(id) on delete cascade,
+  started_at timestamptz not null default now(),
+  ended_at   timestamptz,
+  check (ended_at is null or ended_at >= started_at)
+);
+alter table public.run_sessions enable row level security;
+revoke all on public.run_sessions from anon, authenticated;
+grant select on public.run_sessions to authenticated;
+drop policy if exists sessions_select on public.run_sessions;
+create policy sessions_select on public.run_sessions for select to authenticated
+  using (user_id = auth.uid() or public.is_admin());
 
 -- ---------- 사진 저장소 (비공개) ----------
 insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
@@ -235,12 +251,94 @@ begin
   delete from auth.users where id = p_id;     -- 프로필·기록은 함께 삭제됨
 end $$;
 
+-- 내 START/STOP 상태 (+서버 현재 시각: 폰 시계가 틀려도 경과 시간이 맞도록)
+create or replace function public.run_state()
+returns table (started timestamptz, ended timestamptz, server_now timestamptz)
+language sql stable security definer set search_path = public as $$
+  select s.started_at, s.ended_at, now()
+  from (select 1) x left join public.run_sessions s on s.user_id = auth.uid();
+$$;
+
+create or replace function public.run_start()
+returns table (started timestamptz, ended timestamptz, server_now timestamptz)
+language plpgsql security definer set search_path = public as $$
+declare s public.run_sessions;
+begin
+  if auth.uid() is null then raise exception 'forbidden'; end if;
+  select * into s from public.run_sessions where user_id = auth.uid();
+  if found and s.ended_at is not null then
+    raise exception '저장하지 않은 기록이 있어요. 먼저 저장하거나 취소하세요';
+  end if;
+  if not found then insert into public.run_sessions (user_id) values (auth.uid()); end if;
+  return query select * from public.run_state();
+end $$;
+
+create or replace function public.run_stop()
+returns table (started timestamptz, ended timestamptz, server_now timestamptz)
+language plpgsql security definer set search_path = public as $$
+begin
+  if auth.uid() is null then raise exception 'forbidden'; end if;
+  update public.run_sessions set ended_at = now() where user_id = auth.uid() and ended_at is null;
+  if not found then raise exception '진행 중인 기록이 없어요'; end if;
+  return query select * from public.run_state();
+end $$;
+
+create or replace function public.run_cancel() returns void
+language plpgsql security definer set search_path = public as $$
+begin
+  if auth.uid() is null then raise exception 'forbidden'; end if;
+  delete from public.run_sessions where user_id = auth.uid();
+end $$;
+
+-- STOP 한 기록을 거리·사진·날짜와 함께 저장. 시작·종료 시각은 서버가 기록한 값(한국시간)만 써요.
+create or replace function public.run_submit(p_km numeric, p_photos text[], p_date date) returns bigint
+language plpgsql security definer set search_path = public as $$
+declare s public.run_sessions; st text; en text; rid bigint;
+begin
+  if auth.uid() is null then raise exception 'forbidden'; end if;
+  select * into s from public.run_sessions where user_id = auth.uid() for update;
+  if not found or s.ended_at is null then raise exception 'STOP 을 누른 기록이 없어요'; end if;
+  if not public.photos_ok(p_photos) then raise exception '증빙 사진을 확인하세요 (1~3장)'; end if;
+  st := to_char(s.started_at at time zone 'Asia/Seoul', 'HH24:MI');
+  en := to_char(s.ended_at   at time zone 'Asia/Seoul', 'HH24:MI');
+  if st = en then raise exception '운동 시간이 1분도 안 돼요. 취소하고 다시 하세요'; end if;
+  insert into public.runs (user_id, date, start_time, end_time, km, photos)
+  values (auth.uid(), coalesce(p_date, (s.started_at at time zone 'Asia/Seoul')::date), st, en, p_km, p_photos)
+  returning id into rid;
+  delete from public.run_sessions where user_id = auth.uid();
+  return rid;
+end $$;
+
+-- 관리자: 지금 뛰는 중(ON)인 사람들
+create or replace function public.admin_active()
+returns table (id uuid, name text, username text, started timestamptz, server_now timestamptz)
+language plpgsql stable security definer set search_path = public as $$
+begin
+  if not public.is_admin() then raise exception 'forbidden'; end if;
+  return query
+    select p.id, p.name, p.username, s.started_at, now()
+    from public.run_sessions s join public.profiles p on p.id = s.user_id
+    where s.ended_at is null order by s.started_at;
+end $$;
+
+-- 관리자: START 만 누르고 잊은 사람의 시계를 지움
+create or replace function public.admin_cancel_session(p_id uuid) returns void
+language plpgsql security definer set search_path = public as $$
+begin
+  if not public.is_admin() then raise exception 'forbidden'; end if;
+  delete from public.run_sessions where user_id = p_id;
+end $$;
+
 revoke all on function public.join_open(), public.ping(), public.is_admin(),
   public.admin_summary(date), public.admin_archive_stats(), public.photos_ok(text[]), public.admin_photo_candidates(date),
-  public.admin_reset_password(uuid, text), public.admin_delete_user(uuid) from public, anon;
+  public.admin_reset_password(uuid, text), public.admin_delete_user(uuid),
+  public.run_state(), public.run_start(), public.run_stop(), public.run_cancel(), public.run_submit(numeric, text[], date),
+  public.admin_active(), public.admin_cancel_session(uuid) from public, anon;
 grant execute on function public.join_open(), public.ping() to anon, authenticated;
 grant execute on function public.is_admin(), public.admin_summary(date), public.admin_archive_stats(), public.photos_ok(text[]), public.admin_photo_candidates(date),
-  public.admin_reset_password(uuid, text), public.admin_delete_user(uuid) to authenticated;
+  public.admin_reset_password(uuid, text), public.admin_delete_user(uuid),
+  public.run_state(), public.run_start(), public.run_stop(), public.run_cancel(), public.run_submit(numeric, text[], date),
+  public.admin_active(), public.admin_cancel_session(uuid) to authenticated;
 
 -- ============================================================
 -- 설정 끝. 관리자 지정은 README의 [관리자 지정] SQL을 따로 실행하세요.
